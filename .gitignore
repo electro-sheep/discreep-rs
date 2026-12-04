@@ -1,0 +1,7 @@
+/target
+/vendor
+*.dll
+*.exe
+*.vob
+*.iso
+*.mkv

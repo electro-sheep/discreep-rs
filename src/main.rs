@@ -1,0 +1,459 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+
+use discreep::disc::{self, DiscScan};
+use discreep::library;
+use discreep::pipeline::{self, Event, Options, RipItem, Target, Tools};
+use discreep::{dvdcss, split, tools};
+use eframe::egui;
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 760.0]).with_min_inner_size([800.0, 500.0]),
+        ..Default::default()
+    };
+    eframe::run_native("DISCReep", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[serde(default)]
+struct Settings {
+    drive: String,
+    library_root: String,
+    libdvdcss: String,
+    ffmpeg_dir: String,
+    english_only: bool,
+    keep_stream: bool,
+    eject_when_done: bool,
+    typical_episode_minutes: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            drive: tools::optical_drives().into_iter().next().unwrap_or_else(|| "E:".into()),
+            library_root: "D:\\Media".into(),
+            libdvdcss: String::new(),
+            ffmpeg_dir: String::new(),
+            english_only: true,
+            keep_stream: false,
+            eject_when_done: true,
+            typical_episode_minutes: 0.0,
+        }
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Mode {
+    Movie,
+    Tv,
+}
+
+#[derive(Clone)]
+struct Row {
+    selected: bool,
+    episodes: usize,
+}
+
+struct App {
+    settings: Settings,
+    drives: Vec<String>,
+    scan: Option<DiscScan>,
+    rows: Vec<Row>,
+    feature: Option<usize>,
+    mode: Mode,
+    movie_title: String,
+    movie_year: String,
+    show: String,
+    season: u32,
+    first_episode: u32,
+    rx: Option<Receiver<Event>>,
+    cancel: Arc<AtomicBool>,
+    busy: bool,
+    progress: f32,
+    status: String,
+    log: Vec<String>,
+    last_result: Option<(bool, String)>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        Self {
+            settings,
+            drives: tools::optical_drives(),
+            scan: None,
+            rows: vec![],
+            feature: None,
+            mode: Mode::Movie,
+            movie_title: String::new(),
+            movie_year: String::new(),
+            show: String::new(),
+            season: 1,
+            first_episode: 1,
+            rx: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            busy: false,
+            progress: 0.0,
+            status: "Insert a disc and press Scan.".into(),
+            log: vec![],
+            last_result: None,
+        }
+    }
+
+    fn tools(&self) -> Result<Tools, String> {
+        let opt = |s: &str| (!s.trim().is_empty()).then(|| PathBuf::from(s.trim()));
+        let css = dvdcss::find_library(opt(&self.settings.libdvdcss).as_deref())
+            .ok_or("libdvdcss-2.dll not found - set its path under Settings")?;
+        let ffdir = opt(&self.settings.ffmpeg_dir);
+        let ffmpeg = tools::locate(ffdir.as_deref(), "ffmpeg.exe")
+            .ok_or("ffmpeg.exe not found - set its folder under Settings")?;
+        let ffprobe = tools::locate(ffdir.as_deref(), "ffprobe.exe")
+            .ok_or("ffprobe.exe not found - set its folder under Settings")?;
+        Ok(Tools { libdvdcss: css, ffmpeg, ffprobe })
+    }
+
+    fn start_scan(&mut self) {
+        let tools = match self.tools() {
+            Ok(t) => t,
+            Err(e) => return self.status = e,
+        };
+        let (tx, rx) = channel();
+        let drive = self.settings.drive.clone();
+        self.rx = Some(rx);
+        self.busy = true;
+        self.scan = None;
+        self.last_result = None;
+        std::thread::spawn(move || pipeline::run_scan(tools, drive, tx));
+    }
+
+    fn start_rip(&mut self) {
+        let Some(scan) = self.scan.clone() else { return };
+        let tools = match self.tools() {
+            Ok(t) => t,
+            Err(e) => return self.status = e,
+        };
+        let items = match self.build_items() {
+            Ok(i) => i,
+            Err(e) => return self.status = e,
+        };
+        let options = Options {
+            english_only: self.settings.english_only,
+            keep_stream: self.settings.keep_stream,
+            eject_when_done: self.settings.eject_when_done,
+        };
+        let (tx, rx) = channel();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        let (drive, root) = (self.settings.drive.clone(), PathBuf::from(&self.settings.library_root));
+        self.rx = Some(rx);
+        self.busy = true;
+        self.last_result = None;
+        std::thread::spawn(move || pipeline::run_rip(tools, drive, root, scan, items, options, tx, cancel));
+    }
+
+    fn build_items(&self) -> Result<Vec<RipItem>, String> {
+        match self.mode {
+            Mode::Movie => {
+                let index = self.rows.iter().position(|r| r.selected).ok_or("Select the title set to rip")?;
+                let name = self.movie_title.trim();
+                if name.is_empty() {
+                    return Err("Enter the film's title".into());
+                }
+                let title = match self.movie_year.trim() {
+                    "" => name.to_string(),
+                    y => format!("{name} ({y})"),
+                };
+                Ok(vec![RipItem { title_set: index, target: Target::Movie { title } }])
+            }
+            Mode::Tv => {
+                if self.show.trim().is_empty() {
+                    return Err("Enter the show's name".into());
+                }
+                let mut next = self.first_episode;
+                let mut items = Vec::new();
+                for (i, r) in self.rows.iter().enumerate().filter(|(_, r)| r.selected) {
+                    let count = r.episodes.max(1);
+                    items.push(RipItem {
+                        title_set: i,
+                        target: Target::Episodes {
+                            show: self.show.trim().into(),
+                            season: self.season,
+                            first_episode: next,
+                            count,
+                        },
+                    });
+                    next += count as u32;
+                }
+                if items.is_empty() { Err("Tick the title sets that hold episodes".into()) } else { Ok(items) }
+            }
+        }
+    }
+
+    fn on_scanned(&mut self, scan: DiscScan) {
+        self.feature = disc::choose_feature(&scan.title_sets);
+        self.rows =
+            (0..scan.title_sets.len()).map(|i| Row { selected: Some(i) == self.feature, episodes: 1 }).collect();
+        self.movie_title = library::clean_label(&scan.label);
+        self.show = self.movie_title.clone();
+        self.movie_year.clear();
+        self.mode = Mode::Movie;
+        // Three or more similar-length titles is almost always one episode each.
+        if let Some(f) = self.feature {
+            let main = scan.title_sets[f].duration();
+            let similar = |d: f64| main > 0.0 && (d - main).abs() < main * 0.15;
+            if scan.title_sets.iter().filter(|t| similar(t.duration())).count() >= 3 {
+                self.mode = Mode::Tv;
+                for (row, t) in self.rows.iter_mut().zip(&scan.title_sets) {
+                    row.selected = similar(t.duration()) && disc::is_plausible(t);
+                }
+            }
+        }
+        self.scan = Some(scan);
+    }
+
+    fn poll(&mut self) {
+        let Some(rx) = &self.rx else { return };
+        let mut finished = false;
+        let mut scanned = None;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                Event::Log(l) => self.log.push(l),
+                Event::Progress { fraction, label } => {
+                    self.progress = fraction;
+                    self.status = label;
+                }
+                Event::Scanned(s) => scanned = Some(s),
+                Event::Done { ok, summary } => {
+                    self.status = if ok { "Done.".into() } else { "Failed - see the log.".into() };
+                    self.log.push(summary.clone());
+                    self.last_result = Some((ok, summary));
+                    finished = true;
+                }
+            }
+        }
+        if let Some(s) = scanned {
+            self.on_scanned(s);
+        }
+        if finished {
+            self.busy = false;
+            self.rx = None;
+            self.progress = 0.0;
+        }
+    }
+
+    fn title_table(&mut self, ui: &mut egui::Ui, scan: &DiscScan) {
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            egui::Grid::new("titles").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                for h in ["Rip", "Title set", "Parts", "Size", "Length", "Aspect", "Mbit/s", "Audio", "Subtitles", "Chapters"] {
+                    ui.strong(h);
+                }
+                if self.mode == Mode::Tv {
+                    ui.strong("Episodes");
+                }
+                ui.end_row();
+                for (i, t) in scan.title_sets.iter().enumerate() {
+                    match self.mode {
+                        Mode::Movie => {
+                            if ui.radio(self.rows[i].selected, "").clicked() {
+                                for (j, r) in self.rows.iter_mut().enumerate() {
+                                    r.selected = j == i;
+                                }
+                            }
+                        }
+                        Mode::Tv => {
+                            ui.checkbox(&mut self.rows[i].selected, "");
+                        }
+                    }
+                    let mut name = t.name();
+                    if Some(i) == self.feature {
+                        name += "  ★";
+                    }
+                    ui.label(name).on_hover_text("★ = picked as the main feature");
+                    ui.label(t.vobs.len().to_string());
+                    ui.label(format!("{:.2} GB", t.size_bytes() as f64 / 1e9));
+                    ui.label(format!("{:.0} min", t.duration() / 60.0));
+                    ui.label(if t.info.widescreen { "16:9" } else { "4:3" });
+                    let rate = disc::bitrate_mbps(t).map_or("-".into(), |r| format!("{r:.1}"));
+                    if disc::is_plausible(t) {
+                        ui.label(rate);
+                    } else {
+                        ui.colored_label(egui::Color32::from_rgb(200, 120, 40), format!("{rate} decoy?"))
+                            .on_hover_text("Far too little data for its stated length - probably a fake title used as copy protection");
+                    }
+                    let langs = |v: Vec<(usize, Option<String>)>| {
+                        v.into_iter().map(|(_, l)| l.unwrap_or_else(|| "?".into())).collect::<Vec<_>>().join(" ")
+                    };
+                    ui.label(langs(t.info.audio_languages()));
+                    ui.label(langs(t.info.subtitle_languages()));
+                    ui.label(t.info.chapters().len().to_string());
+                    if self.mode == Mode::Tv {
+                        let row = &mut self.rows[i];
+                        ui.add_enabled(row.selected, egui::DragValue::new(&mut row.episodes).range(1..=30));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.settings);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll();
+        if self.busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.heading("DISCReep");
+                ui.separator();
+                ui.label("Drive");
+                egui::ComboBox::from_id_salt("drive").selected_text(self.settings.drive.clone()).show_ui(ui, |ui| {
+                    for d in &self.drives {
+                        ui.selectable_value(&mut self.settings.drive, d.clone(), d);
+                    }
+                });
+                if ui.button("⟳").on_hover_text("Refresh drive list").clicked() {
+                    self.drives = tools::optical_drives();
+                }
+                if ui.add_enabled(!self.busy, egui::Button::new("Scan disc")).clicked() {
+                    self.start_scan();
+                }
+                if ui.add_enabled(!self.busy, egui::Button::new("Eject")).clicked() {
+                    tools::eject(&self.settings.drive);
+                }
+                ui.separator();
+                ui.label("Library");
+                ui.add(egui::TextEdit::singleline(&mut self.settings.library_root).desired_width(220.0));
+                if ui.button("Browse…").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        self.settings.library_root = p.display().to_string();
+                    }
+            });
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new("Settings").show(ui, |ui| {
+                egui::Grid::new("settings").num_columns(2).show(ui, |ui| {
+                    ui.label("libdvdcss-2.dll");
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.libdvdcss).hint_text("auto: vendor\\ or PATH").desired_width(400.0));
+                    ui.end_row();
+                    ui.label("ffmpeg folder");
+                    ui.add(egui::TextEdit::singleline(&mut self.settings.ffmpeg_dir).hint_text("auto: vendor\\ffmpeg\\bin or PATH").desired_width(400.0));
+                    ui.end_row();
+                    ui.label("Detected");
+                    ui.label(match self.tools() {
+                        Ok(t) => format!("✔ {}  |  {}", t.libdvdcss.display(), t.ffmpeg.display()),
+                        Err(e) => format!("✘ {e}"),
+                    });
+                    ui.end_row();
+                });
+                ui.checkbox(&mut self.settings.english_only, "English only - English audio and subtitles (forced subs included); other dubs and subtitle languages are dropped");
+                ui.checkbox(&mut self.settings.keep_stream, "Keep the decrypted stream after remuxing (always kept if a remux fails)");
+                ui.checkbox(&mut self.settings.eject_when_done, "Eject the disc when finished");
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::Panel::bottom("bottom").resizable(true).default_size(200.0).show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 90.0).max(100.0);
+                ui.add(egui::ProgressBar::new(self.progress).desired_width(width).text(self.status.clone()));
+                if ui.add_enabled(self.busy, egui::Button::new("Cancel")).clicked() {
+                    self.cancel.store(true, Ordering::Relaxed);
+                }
+            });
+            if let Some((ok, summary)) = &self.last_result {
+                let color =
+                    if *ok { egui::Color32::from_rgb(60, 160, 80) } else { egui::Color32::from_rgb(200, 70, 60) };
+                ui.colored_label(color, summary.lines().last().unwrap_or(""));
+            }
+            ui.separator();
+            egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                for line in &self.log {
+                    ui.monospace(line);
+                }
+            });
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            let Some(scan) = self.scan.clone() else {
+                ui.centered_and_justified(|ui| ui.label(self.status.clone()));
+                return;
+            };
+            ui.horizontal(|ui| {
+                ui.strong(scan.label.clone());
+                ui.label(if scan.encrypted { "· CSS encrypted" } else { "· not encrypted" });
+            });
+            ui.add_space(4.0);
+            self.title_table(ui, &scan);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.mode, Mode::Movie, "🎬 Film");
+                ui.selectable_value(&mut self.mode, Mode::Tv, "📺 TV episodes");
+            });
+            ui.add_space(4.0);
+            let root = PathBuf::from(&self.settings.library_root);
+            match self.mode {
+                Mode::Movie => {
+                    ui.horizontal(|ui| {
+                        ui.label("Title");
+                        ui.add(egui::TextEdit::singleline(&mut self.movie_title).desired_width(320.0));
+                        ui.label("Year");
+                        ui.add(egui::TextEdit::singleline(&mut self.movie_year).desired_width(60.0).hint_text("2004"));
+                    });
+                    if self.movie_year.trim().is_empty() {
+                        ui.small("Jellyfin matches films on the year - add it if you can.");
+                    }
+                    let title = format!("{} ({})", self.movie_title.trim(), self.movie_year.trim());
+                    ui.small(format!("→ {}", library::movie_path(&root, &title).display()));
+                }
+                Mode::Tv => {
+                    ui.horizontal(|ui| {
+                        ui.label("Show");
+                        ui.add(egui::TextEdit::singleline(&mut self.show).desired_width(260.0));
+                        ui.label("Season");
+                        ui.add(egui::DragValue::new(&mut self.season).range(0..=99));
+                        ui.label("First episode on this disc");
+                        ui.add(egui::DragValue::new(&mut self.first_episode).range(1..=999));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Typical episode length (min)");
+                        ui.add(egui::DragValue::new(&mut self.settings.typical_episode_minutes).range(0.0..=120.0));
+                        if ui.button("Guess episodes per title").clicked() {
+                            for (row, t) in self.rows.iter_mut().zip(&scan.title_sets) {
+                                if row.selected {
+                                    row.episodes =
+                                        split::guess_episodes(t.duration(), self.settings.typical_episode_minutes);
+                                }
+                            }
+                        }
+                    });
+                    ui.small("A title holding several episodes is split at chapter marks backed by black frames.");
+                    let total: usize = self.rows.iter().filter(|r| r.selected).map(|r| r.episodes.max(1)).sum();
+                    if total > 0 {
+                        let last = self.first_episode + total as u32 - 1;
+                        let first_path = library::episode_path(&root, &self.show, self.season, self.first_episode);
+                        ui.small(format!("→ E{:02}–E{:02}, e.g. {}", self.first_episode, last, first_path.display()));
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            let ready = !self.busy && self.rows.iter().any(|r| r.selected);
+            if ui.add_enabled(ready, egui::Button::new(egui::RichText::new("  Rip  ").size(18.0))).clicked() {
+                self.start_rip();
+            }
+        });
+    }
+}
