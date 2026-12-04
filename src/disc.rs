@@ -185,7 +185,8 @@ pub fn scan(css: &mut DvdCss, log: &mut dyn FnMut(String)) -> Result<DiscScan> {
 pub fn choose_feature(sets: &[TitleSet]) -> Option<usize> {
     // Obfuscated discs (Disney, Sony) carry decoy titles whose IFO claims a long running
     // time over a few hundred MB - an impossible bitrate for DVD video. Ignore those.
-    let plausible: Vec<usize> = (0..sets.len()).filter(|&i| is_plausible(&sets[i])).collect();
+    let real = genuine(sets);
+    let plausible: Vec<usize> = (0..sets.len()).filter(|&i| real[i]).collect();
     let candidates = if plausible.is_empty() { (0..sets.len()).collect() } else { plausible };
 
     let longest = candidates.iter().map(|&i| sets[i].duration()).fold(0.0, f64::max);
@@ -198,6 +199,43 @@ pub fn choose_feature(sets: &[TitleSet]) -> Option<usize> {
     pool.into_iter().max_by(|&a, &b| {
         sets[a].duration().total_cmp(&sets[b].duration()).then(sets[a].size_bytes().cmp(&sets[b].size_bytes()))
     })
+}
+
+/// How much of a title set's main chain plays in disc order: 1.0 when every cell follows
+/// the one before it on the disc.
+pub fn disc_order(ts: &TitleSet) -> f64 {
+    let Some(main) = ts.info.main_chain() else { return 0.0 };
+    let steps: Vec<bool> = main.cells.windows(2).map(|w| w[1].first_sector > w[0].first_sector).collect();
+    if steps.is_empty() { 1.0 } else { steps.iter().filter(|&&up| up).count() as f64 / steps.len() as f64 }
+}
+
+/// Title sets that are copies of another's video with a scrambled playback order - Disney's
+/// protection (Wall-E carries eleven, all pointing at the same 5.86 GB). Title sets whose
+/// VOBs start at the same sector share their video; of each such group only the one that
+/// plays it most nearly in disc order is real.
+pub fn decoy_copies(sets: &[TitleSet]) -> Vec<bool> {
+    let start = |t: &TitleSet| t.vobs.first().filter(|v| v.size > 0).map(|v| v.lba);
+    let mut decoy = vec![false; sets.len()];
+    for (i, t) in sets.iter().enumerate() {
+        let Some(lba) = start(t) else { continue };
+        let group: Vec<usize> = (0..sets.len()).filter(|&j| start(&sets[j]) == Some(lba)).collect();
+        if group.len() < 2 {
+            continue;
+        }
+        // Best order wins; ties go to the lowest-numbered title set.
+        let best = group
+            .iter()
+            .copied()
+            .max_by(|&a, &b| disc_order(&sets[a]).total_cmp(&disc_order(&sets[b])).then(b.cmp(&a)));
+        decoy[i] = best != Some(i);
+    }
+    decoy
+}
+
+/// Title sets worth offering: not an impossible-bitrate decoy, not a scrambled copy.
+pub fn genuine(sets: &[TitleSet]) -> Vec<bool> {
+    let copies = decoy_copies(sets);
+    sets.iter().zip(copies).map(|(t, copy)| is_plausible(t) && !copy).collect()
 }
 
 /// Average bitrate in megabits per second, if the IFO gave a duration.
@@ -285,7 +323,8 @@ mod tests {
     fn set(n: u32, minutes: f64, wide: bool, size: u64) -> TitleSet {
         TitleSet {
             number: n,
-            vobs: vec![entry("VTS_01_1.VOB", size)],
+            // Each title set its own video, as on an ordinary disc.
+            vobs: vec![DirEntry { lba: n * 100_000, ..entry("VTS_01_1.VOB", size) }],
             info: TitleSetInfo {
                 widescreen: wide,
                 chains: vec![Pgc { duration: minutes * 60.0, ..Default::default() }],
@@ -344,6 +383,29 @@ mod tests {
         film.info.chains.push(Pgc { duration: 118.0 * 60.0, ..Default::default() });
         assert_eq!(film.duration(), 120.0 * 60.0);
         assert!(extra.episode_lengths().is_empty());
+    }
+
+    #[test]
+    fn scrambled_copies_of_the_same_video_are_decoys() {
+        // Wall-E: every title set points at the same VOBs; only VTS_09 plays them in order.
+        use crate::ifo::Cell;
+        let film = |n: u32, minutes: f64, order: &[u32]| {
+            let mut t = set(n, minutes, true, 5_860_000_000);
+            for v in &mut t.vobs {
+                v.lba = 7329;
+            }
+            t.info.chains[0].cells =
+                order.iter().map(|&s| Cell { first_sector: s, last_sector: s + 9, duration: 1.0 }).collect();
+            t
+        };
+        let sets = vec![
+            film(3, 96.0, &[0, 10, 30, 20, 40]),
+            film(7, 103.0, &[0, 30, 10, 20, 40]),
+            film(9, 93.4, &[0, 10, 20, 30, 40]),
+            film(13, 95.9, &[0, 20, 10, 30, 40]),
+        ];
+        assert_eq!(decoy_copies(&sets), vec![true, true, false, true]);
+        assert_eq!(choose_feature(&sets), Some(2));
     }
 
     #[test]

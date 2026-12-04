@@ -591,10 +591,17 @@ impl App {
         if let Some(f) = self.feature {
             let main = scan.title_sets[f].duration();
             let similar = |d: f64| main > 0.0 && (d - main).abs() < main * 0.15;
-            if scan.title_sets.iter().filter(|t| similar(t.duration())).count() >= 3 {
+            // Decoys don't count: Disney discs repeat the film in a dozen scrambled copies.
+            let real = disc::genuine(&scan.title_sets);
+            let episodes = |i: usize| real[i] && similar(scan.title_sets[i].duration());
+            let decoys = real.iter().filter(|r| !**r).count();
+            if decoys > 0 {
+                self.log.push(format!("{decoys} decoy title set(s) ignored (copy protection)"));
+            }
+            if (0..scan.title_sets.len()).filter(|&i| episodes(i)).count() >= 3 {
                 self.mode = Mode::Tv;
-                for (row, t) in self.rows.iter_mut().zip(&scan.title_sets) {
-                    row.selected = similar(t.duration()) && disc::is_plausible(t);
+                for (i, row) in self.rows.iter_mut().enumerate() {
+                    row.selected = episodes(i);
                 }
             } else if scan.title_sets[f].episode_lengths().len() >= 2 || label.season.is_some() {
                 self.mode = Mode::Tv;
@@ -689,13 +696,26 @@ impl App {
     fn title_table(&mut self, ui: &mut egui::Ui, scan: &DiscScan) {
         egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
             egui::Grid::new("titles").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
-                for h in ["Rip", "Title set", "Parts", "Size", "Length", "Aspect", "Mbit/s", "Audio", "Subtitles", "Chapters"] {
+                for h in [
+                    "Rip",
+                    "Title set",
+                    "Parts",
+                    "Size",
+                    "Length",
+                    "Aspect",
+                    "Mbit/s",
+                    "Audio",
+                    "Subtitles",
+                    "Chapters",
+                ] {
                     ui.strong(h);
                 }
                 if self.mode == Mode::Tv {
                     ui.strong("Episodes");
                 }
                 ui.end_row();
+                let real = disc::genuine(&scan.title_sets);
+                let copies = disc::decoy_copies(&scan.title_sets);
                 for (i, t) in scan.title_sets.iter().enumerate() {
                     match self.mode {
                         Mode::Movie | Mode::Auto => {
@@ -719,11 +739,16 @@ impl App {
                     ui.label(format!("{:.0} min", t.duration() / 60.0));
                     ui.label(if t.info.widescreen { "16:9" } else { "4:3" });
                     let rate = disc::bitrate_mbps(t).map_or("-".into(), |r| format!("{r:.1}"));
-                    if disc::is_plausible(t) {
+                    if real[i] {
                         ui.label(rate);
                     } else {
-                        ui.colored_label(egui::Color32::from_rgb(200, 120, 40), format!("{rate} decoy?"))
-                            .on_hover_text("Far too little data for its stated length - probably a fake title used as copy protection");
+                        let why = if copies[i] {
+                            "Same video as another title set, played in a scrambled order - a copy-protection decoy"
+                        } else {
+                            "Far too little data for its stated length - probably a fake title used as copy protection"
+                        };
+                        ui.colored_label(egui::Color32::from_rgb(200, 120, 40), format!("{rate} decoy"))
+                            .on_hover_text(why);
                     }
                     let langs = |v: Vec<(usize, Option<String>)>| {
                         v.into_iter().map(|(_, l)| l.unwrap_or_else(|| "?".into())).collect::<Vec<_>>().join(" ")

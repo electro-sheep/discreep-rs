@@ -115,9 +115,15 @@ pub fn classify(total: f64, cuts: &[f64]) -> Vec<Part> {
     let mut lens: Vec<f64> = parts.iter().map(|(a, b)| b - a).collect();
     lens.sort_by(f64::total_cmp);
     let median = lens[(lens.len() - 1) / 2];
+    let several = parts.len() > 1;
+    // Among several parts an episode is at least 10 minutes and has another part of its
+    // length beside it. Little Britain S2 disc 2 is all extras: 100 min of features
+    // and a 2.8 min clip, neither of them an episode.
+    let partnered = |len: f64| lens.iter().filter(|&&l| parts_len_ok(l, len)).count() >= 2;
     let mut out: Vec<Part> = Vec::new();
     for (start, end) in parts {
-        let episode = parts_len_ok(end - start, median);
+        let len = end - start;
+        let episode = parts_len_ok(len, median) && (!several || (len >= 600.0 && partnered(len)));
         match out.last_mut() {
             Some(last) if !episode && !last.episode => last.end = end,
             _ => out.push(Part { start, end, episode }),
@@ -128,6 +134,21 @@ pub fn classify(total: f64, cuts: &[f64]) -> Vec<Part> {
 
 fn parts_len_ok(len: f64, median: f64) -> bool {
     len <= median * 1.2 && len >= median / 1.2
+}
+
+#[cfg(test)]
+mod extras_tests {
+    use super::*;
+
+    #[test]
+    fn a_disc_of_extras_has_no_episodes() {
+        let parts = classify(102.8 * 60.0, &[100.0 * 60.0]);
+        assert!(parts.iter().all(|p| !p.episode), "{parts:?}");
+        // A lone title is still one episode, and real episodes still are.
+        assert!(classify(28.0 * 60.0, &[])[0].episode);
+        let eps = classify(4.0 * 28.0 * 60.0, &[1680.0, 3360.0, 5040.0]);
+        assert_eq!(eps.iter().filter(|p| p.episode).count(), 4);
+    }
 }
 
 /// Guess how many episodes a title holds from its length and a typical episode length.
