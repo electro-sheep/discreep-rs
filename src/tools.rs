@@ -94,3 +94,59 @@ pub fn eject(drive: &str) -> bool {
         .map(|s| s.success())
         .unwrap_or(false)
 }
+
+/// The disc currently in `drive` as "label/serial", or None with the tray empty or open.
+/// Used to notice a newly inserted disc; may block for a few seconds while a disc spins up,
+/// so call it off the UI thread.
+pub fn disc_identity(drive: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" {
+            fn GetVolumeInformationW(
+                root: *const u16,
+                name: *mut u16,
+                name_len: u32,
+                serial: *mut u32,
+                max_component: *mut u32,
+                flags: *mut u32,
+                fs_name: *mut u16,
+                fs_len: u32,
+            ) -> i32;
+            fn SetErrorMode(mode: u32) -> u32;
+        }
+        const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+        let root: Vec<u16> = std::ffi::OsStr::new(&format!("{}\\", drive.trim_end_matches(['\\', '/'])))
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let mut name = [0u16; 261];
+        let (mut serial, mut max, mut flags) = (0u32, 0u32, 0u32);
+        // SAFETY: buffers are sized as passed; SetErrorMode stops Windows showing a
+        // "no disc in drive" dialog for an empty tray.
+        let ok = unsafe {
+            let old = SetErrorMode(SEM_FAILCRITICALERRORS);
+            let ok = GetVolumeInformationW(
+                root.as_ptr(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+                &mut serial,
+                &mut max,
+                &mut flags,
+                std::ptr::null_mut(),
+                0,
+            );
+            SetErrorMode(old);
+            ok
+        };
+        (ok != 0).then(|| {
+            let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            format!("{}/{serial:08X}", String::from_utf16_lossy(&name[..end]))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = drive;
+        None
+    }
+}

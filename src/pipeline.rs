@@ -23,8 +23,23 @@ pub struct Tools {
 
 #[derive(Debug, Clone)]
 pub enum Target {
-    Movie { title: String },
-    Episodes { show: String, season: u32, first_episode: u32, count: usize },
+    Movie {
+        title: String,
+    },
+    /// `count` 0 = work it out from the disc (program chains, then black gaps). Later
+    /// title sets carry on numbering from wherever the previous one stopped.
+    Episodes {
+        show: String,
+        season: u32,
+        first_episode: u32,
+        count: usize,
+    },
+    /// Nobody said: a film unless the video splits into three or more even episodes.
+    Auto {
+        name: String,
+        season: u32,
+        first_episode: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -51,11 +66,20 @@ pub enum Event {
 struct Ctx<'a> {
     tx: &'a Sender<Event>,
     cancel: &'a AtomicBool,
+    /// Every log line is also appended here, so a rip can be reviewed after the window closes.
+    log_file: Option<PathBuf>,
 }
 
 impl Ctx<'_> {
     fn log(&self, s: impl Into<String>) {
-        let _ = self.tx.send(Event::Log(s.into()));
+        let s = s.into();
+        if let Some(path) = &self.log_file {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{s}");
+            }
+        }
+        let _ = self.tx.send(Event::Log(s));
     }
     fn progress(&self, fraction: f32, label: impl Into<String>) {
         let _ = self.tx.send(Event::Progress { fraction: fraction.clamp(0.0, 1.0), label: label.into() });
@@ -63,7 +87,7 @@ impl Ctx<'_> {
 }
 
 pub fn run_scan(tools: Tools, drive: String, tx: Sender<Event>) {
-    let ctx = Ctx { tx: &tx, cancel: &AtomicBool::new(false) };
+    let ctx = Ctx { tx: &tx, cancel: &AtomicBool::new(false), log_file: None };
     ctx.progress(0.0, format!("Scanning {drive}..."));
     let result = DvdCss::open(&tools.libdvdcss, &drive).and_then(|mut css| disc::scan(&mut css, &mut |m| ctx.log(m)));
     match result {
@@ -94,7 +118,16 @@ pub fn run_rip(
     tx: Sender<Event>,
     cancel: Arc<AtomicBool>,
 ) {
-    let ctx = Ctx { tx: &tx, cancel: &cancel };
+    let logs = library_root.join(".discreep-logs");
+    let log_file = std::fs::create_dir_all(&logs).ok().map(|_| {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        logs.join(format!("{}_{stamp}.log", library::sanitise(&scan.label)))
+    });
+    let ctx = Ctx { tx: &tx, cancel: &cancel, log_file };
+    ctx.log(format!("=== {} on {drive} ===", scan.label));
+    for item in &items {
+        ctx.log(format!("  plan: title set {} -> {:?}", item.title_set + 1, item.target));
+    }
     let result = rip_all(&ctx, &tools, &drive, &library_root, &scan, &items, &options);
     let (ok, summary) = match result {
         Ok(lines) => (true, lines.join("\n")),
@@ -103,6 +136,11 @@ pub fn run_rip(
     if options.eject_when_done && ok {
         crate::tools::eject(&drive);
     }
+    ctx.log(format!(
+        "=== {} ===
+{summary}",
+        if ok { "finished" } else { "FAILED" }
+    ));
     let _ = tx.send(Event::Done { ok, summary });
 }
 
@@ -119,6 +157,7 @@ fn rip_all(
     std::fs::create_dir_all(&staging).with_context(|| format!("cannot create {}", staging.display()))?;
     let mut css = DvdCss::open(&tools.libdvdcss, drive)?;
     let mut summary = Vec::new();
+    let mut next_episode: Option<u32> = None;
 
     for (n, item) in items.iter().enumerate() {
         let ts = scan.title_sets.get(item.title_set).ok_or_else(|| anyhow!("title set index out of range"))?;
@@ -151,31 +190,56 @@ fn rip_all(
                 remux_and_verify(ctx, tools, ts, &stream, &dest, options, &step).map(|v| vec![format!("{title}: {v}")])
             }
             Target::Episodes { show, season, first_episode, count } => {
+                let first = next_episode.unwrap_or(*first_episode);
                 let combined = staging.join(format!("{}_{}.mkv", library::sanitise(&scan.label), ts.name()));
-                let mut lines = Vec::new();
-                if *count <= 1 {
-                    let dest = library::episode_path(root, show, *season, *first_episode);
-                    let v = remux_and_verify(ctx, tools, ts, &stream, &dest, options, &step)?;
-                    lines.push(format!("{show} S{season:02}E{first_episode:02}: {v}"));
+                if *count == 1 {
+                    let dest = library::episode_path(root, show, *season, first);
+                    next_episode = Some(first + 1);
+                    remux_and_verify(ctx, tools, ts, &stream, &dest, options, &step)
+                        .map(|v| vec![format!("{show} S{season:02}E{first:02}: {v}")])
                 } else {
-                    remux_and_verify(ctx, tools, ts, &stream, &combined, options, &step)?;
-                    lines.extend(split_episodes(
-                        ctx,
-                        tools,
-                        ts,
-                        &combined,
-                        root,
-                        show,
-                        *season,
-                        *first_episode,
-                        *count,
-                        &step,
-                    )?);
-                    if !options.keep_stream {
-                        let _ = std::fs::remove_file(&combined);
-                    }
+                    remux_and_verify(ctx, tools, ts, &stream, &combined, options, &step).and_then(|_| {
+                        let blacks = find_blacks(ctx, tools, &combined, &step)?;
+                        let parts = plan_parts(ctx, ts, &combined, tools, &blacks, *count)?;
+                        let (lines, next) =
+                            split_episodes(ctx, tools, ts, &combined, root, show, *season, first, &parts, &step)?;
+                        next_episode = Some(next);
+                        if !options.keep_stream {
+                            let _ = std::fs::remove_file(&combined);
+                        }
+                        Ok(lines)
+                    })
                 }
-                Ok(lines)
+            }
+            Target::Auto { name, season, first_episode } => {
+                // Film or a run of episodes? Decided from the video: three or more parts of
+                // matching length between long black gaps (or the disc's own episode chains).
+                let combined = staging.join(format!("{}_{}.mkv", library::sanitise(&scan.label), ts.name()));
+                remux_and_verify(ctx, tools, ts, &stream, &combined, options, &step).and_then(|_| {
+                    let blacks = find_blacks(ctx, tools, &combined, &step)?;
+                    let parts = plan_parts(ctx, ts, &combined, tools, &blacks, 0)?;
+                    if parts.iter().filter(|p| p.episode).count() >= 3 {
+                        let first = next_episode.unwrap_or(*first_episode);
+                        ctx.log(format!("  looks like TV - filing as {name} season {season}"));
+                        let (lines, next) =
+                            split_episodes(ctx, tools, ts, &combined, root, name, *season, first, &parts, &step)?;
+                        next_episode = Some(next);
+                        let _ = std::fs::remove_file(&combined);
+                        Ok(lines)
+                    } else {
+                        let dest = library::movie_path(root, name);
+                        ctx.log(format!("  looks like a film - {}", dest.display()));
+                        if let Some(dir) = dest.parent() {
+                            std::fs::create_dir_all(dir)?;
+                        }
+                        std::fs::rename(&combined, &dest)
+                            .or_else(|_| {
+                                std::fs::copy(&combined, &dest).map(|_| std::fs::remove_file(&combined)).map(|_| ())
+                            })
+                            .with_context(|| format!("cannot move the film to {}", dest.display()))?;
+                        Ok(vec![format!("{name}: filed as a film")])
+                    }
+                })
             }
         };
         // A failed remux keeps the decrypted stream, so retrying does not cost another
@@ -205,6 +269,7 @@ fn remux_and_verify(
         &streams,
         &ts.info.audio_languages(),
         &ts.info.subtitle_languages(),
+        &ts.info.commentary_slots(),
         options.english_only,
     );
     for d in &sel.dropped {
@@ -252,6 +317,47 @@ fn remux_and_verify(
     Ok(line)
 }
 
+fn find_blacks(ctx: &Ctx, tools: &Tools, combined: &Path, step: &str) -> Result<Vec<media::Black>> {
+    ctx.progress(0.0, format!("{step}: finding episode boundaries (scanning for black frames)"));
+    media::detect_black(&tools.ffmpeg, combined)
+}
+
+/// Where the title divides. `count` >= 2: exactly that many episodes, placed by
+/// chapters and black gaps. Otherwise worked out from the disc and the video.
+fn plan_parts(
+    ctx: &Ctx,
+    ts: &TitleSet,
+    combined: &Path,
+    tools: &Tools,
+    blacks: &[media::Black],
+    count: usize,
+) -> Result<Vec<split::Part>> {
+    let (_, total) = media::probe(&tools.ffprobe, combined)?;
+    let total = total.unwrap_or(ts.duration());
+    let chapters = ts.info.chapters();
+    let blacks = blacks.to_vec();
+    Ok(if count >= 2 {
+        let cuts = split::find_boundaries(total, count, &chapters, &blacks);
+        let mut bounds = vec![0.0];
+        bounds.extend(&cuts);
+        bounds.push(total);
+        bounds.windows(2).map(|w| split::Part { start: w[0], end: w[1], episode: true }).collect()
+    } else {
+        let lengths = ts.info.episode_lengths();
+        let cuts = if lengths.is_empty() {
+            ctx.log("  episode count not given - finding breaks from long black gaps");
+            split::detect_breaks(total, &blacks)
+        } else {
+            ctx.log(format!(
+                "  episode count not given - the disc lists {} episodes as separate chains",
+                lengths.len()
+            ));
+            split::breaks_from_lengths(&lengths, &blacks)
+        };
+        split::classify(total, &cuts)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn split_episodes(
     ctx: &Ctx,
@@ -262,36 +368,60 @@ fn split_episodes(
     show: &str,
     season: u32,
     first: u32,
-    count: usize,
+    parts: &[split::Part],
     step: &str,
-) -> Result<Vec<String>> {
-    ctx.progress(0.0, format!("{step}: finding episode boundaries (scanning for black frames)"));
-    let (_, total) = media::probe(&tools.ffprobe, combined)?;
-    let total = total.unwrap_or(ts.duration());
-    let blacks = media::detect_black(&tools.ffmpeg, combined)?;
-    let cuts = split::find_boundaries(total, count, &ts.info.chapters(), &blacks);
+) -> Result<(Vec<String>, u32)> {
+    let chapters = ts.info.chapters();
+    let episodes = parts.iter().filter(|p| p.episode).count();
     ctx.log(format!(
-        "  boundaries at {}",
-        cuts.iter().map(|c| format!("{:.2} min", c / 60.0)).collect::<Vec<_>>().join(", ")
+        "  {episodes} episode(s), {} extra(s); parts: {}",
+        parts.len() - episodes,
+        parts
+            .iter()
+            .map(|p| format!("{:.1}{}", (p.end - p.start) / 60.0, if p.episode { "" } else { " (extra)" }))
+            .collect::<Vec<_>>()
+            .join(", ")
     ));
 
-    let mut bounds = vec![0.0];
-    bounds.extend(&cuts);
     let mut lines = Vec::new();
-    for (i, &start) in bounds.iter().enumerate().take(count) {
-        let end = cuts.get(i).copied();
-        let ep = first + i as u32;
-        let dest = library::episode_path(root, show, season, ep);
-        let args = media::cut_args(combined, &dest, start, end);
-        media::run_ffmpeg(&tools.ffmpeg, &args, &dest, ctx.cancel, &mut |_| {
-            ctx.progress((i as f32 + 0.5) / count as f32, format!("{step}: writing episode {ep}"));
-        })?;
+    let (mut ep, mut extra) = (first, 1);
+    for (i, part) in parts.iter().enumerate() {
+        let (dest, name) = if part.episode {
+            (library::episode_path(root, show, season, ep), format!("{show} S{season:02}E{ep:02}"))
+        } else {
+            (library::extra_path(root, show, season, extra), format!("{show} S{season:02} extra {extra}"))
+        };
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let length = part.end - part.start;
+        let ch_file = combined.with_extension(format!("part{i}.chapters.txt"));
+        let shifted = media::chapters_within(&chapters, part.start, part.end);
+        std::fs::write(&ch_file, media::chapters_metadata(&shifted, length))?;
+        let end = (i + 1 < parts.len()).then_some(part.end);
+        let args = media::cut_args(combined, &dest, part.start, end, Some(&ch_file));
+        let result = media::run_ffmpeg(&tools.ffmpeg, &args, &dest, ctx.cancel, &mut |_| {
+            ctx.progress((i as f32 + 0.5) / parts.len() as f32, format!("{step}: writing {name}"));
+        });
+        let _ = std::fs::remove_file(&ch_file);
+        result?;
+
+        // Each part is checked against the length it was cut to, not just the whole title.
         let (_, d) = media::probe(&tools.ffprobe, &dest)?;
-        let line = format!("{show} S{season:02}E{ep:02}: {:.1} min", d.unwrap_or(0.0) / 60.0);
+        let (integrity, verdict) = library::verify(length, d);
+        let line = format!("{name}: {verdict}");
         ctx.log(format!("  {line}"));
+        if integrity == Integrity::Truncated {
+            return Err(anyhow!("{line}"));
+        }
         lines.push(line);
+        if part.episode {
+            ep += 1;
+        } else {
+            extra += 1;
+        }
     }
-    Ok(lines)
+    Ok((lines, ep))
 }
 
 fn langs(v: &[(usize, Option<String>)]) -> String {

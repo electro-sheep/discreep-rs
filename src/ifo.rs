@@ -92,6 +92,15 @@ pub struct AudioAttr {
     pub coding: String,
     pub channels: u8,
     pub language: Option<String>,
+    /// Code extension: 0 unspecified, 1 normal, 2 visually impaired, 3/4 director's comments.
+    pub extension: u8,
+}
+
+impl AudioAttr {
+    /// Commentary or audio description - never the track you watch the programme with.
+    pub fn is_commentary(&self) -> bool {
+        matches!(self.extension, 2..=4)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -170,6 +179,7 @@ pub fn parse_vts_ifo(data: &[u8]) -> Option<TitleSetInfo> {
             .into(),
             channels: (a[1] & 0x07) + 1,
             language: if (a[0] & 0x0C) >> 2 == 1 { language(&a[2..4]) } else { None },
+            extension: a[5],
         })
         .collect();
     let subp_count = (data.get(OFF_SUBP_COUNT).copied().unwrap_or(0) as usize).min(MAX_SUBP);
@@ -221,6 +231,21 @@ impl TitleSetInfo {
             .map(|i| (i, self.audio[i].language.as_deref().map(to_iso639_2)))
             .collect()
     }
+    /// IFO slots of the audio tracks the disc marks as commentary or audio description.
+    pub fn commentary_slots(&self) -> Vec<usize> {
+        self.audio.iter().enumerate().filter(|(_, a)| a.is_commentary()).map(|(i, _)| i).collect()
+    }
+
+    /// When the title set holds each episode as its own program chain as well as a
+    /// "play all" chain, the episode lengths in order. Empty if the chains don't add up.
+    pub fn episode_lengths(&self) -> Vec<f64> {
+        let total = self.duration();
+        let parts: Vec<f64> =
+            self.chains.iter().map(|c| c.duration).filter(|&d| d >= 5.0 * 60.0 && d < total * 0.9).collect();
+        let sum: f64 = parts.iter().sum();
+        if parts.len() >= 2 && (sum - total).abs() <= total * 0.03 { parts } else { Vec::new() }
+    }
+
     pub fn subtitle_languages(&self) -> Vec<(usize, Option<String>)> {
         let present = self.main_chain().map(|c| c.subp_present.clone()).filter(|v| !v.is_empty());
         let indices = present.unwrap_or_else(|| (0..self.subtitles.len()).collect());

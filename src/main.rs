@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 
 use discreep::disc::{self, DiscScan};
 use discreep::library;
@@ -30,6 +30,8 @@ struct Settings {
     keep_stream: bool,
     eject_when_done: bool,
     typical_episode_minutes: f64,
+    /// Rip every disc as soon as it's inserted, with names worked out from the disc.
+    auto_rip: bool,
 }
 
 impl Default for Settings {
@@ -43,6 +45,7 @@ impl Default for Settings {
             keep_stream: false,
             eject_when_done: true,
             typical_episode_minutes: 0.0,
+            auto_rip: true,
         }
     }
 }
@@ -51,12 +54,23 @@ impl Default for Settings {
 enum Mode {
     Movie,
     Tv,
+    /// Film or TV decided after ripping, from the video itself.
+    Auto,
 }
 
 #[derive(Clone)]
 struct Row {
     selected: bool,
+    /// 0 = work it out from the disc.
     episodes: usize,
+}
+
+/// Which disc is in the drive, kept current by a background thread (the query can block
+/// for seconds while a disc spins up).
+#[derive(Default)]
+struct DriveWatch {
+    drive: String,
+    disc: Option<String>,
 }
 
 struct App {
@@ -78,11 +92,27 @@ struct App {
     status: String,
     log: Vec<String>,
     last_result: Option<(bool, String)>,
+    watch: Arc<Mutex<DriveWatch>>,
+    /// The disc auto-rip last started on, so it isn't ripped twice.
+    handled: Option<String>,
+    auto_pending: bool,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
+        let watch = Arc::new(Mutex::new(DriveWatch { drive: settings.drive.clone(), disc: None }));
+        let w = watch.clone();
+        std::thread::spawn(move || {
+            loop {
+                let drive = w.lock().map(|g| g.drive.clone()).unwrap_or_default();
+                let disc = tools::disc_identity(&drive);
+                if let Ok(mut g) = w.lock() {
+                    g.disc = disc;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+        });
         Self {
             settings,
             drives: tools::optical_drives(),
@@ -102,6 +132,33 @@ impl App {
             status: "Insert a disc and press Scan.".into(),
             log: vec![],
             last_result: None,
+            watch,
+            handled: None,
+            auto_pending: false,
+        }
+    }
+
+    /// Auto-rip: a disc we haven't handled yet has appeared -> scan it; `on_scanned` rips it.
+    fn auto_rip_tick(&mut self) {
+        let disc = match self.watch.lock() {
+            Ok(mut g) => {
+                g.drive = self.settings.drive.clone();
+                g.disc.clone()
+            }
+            Err(_) => return,
+        };
+        if !self.settings.auto_rip || self.busy {
+            return;
+        }
+        match disc {
+            None => self.handled = None,
+            Some(id) if self.handled.as_ref() != Some(&id) => {
+                self.handled = Some(id.clone());
+                self.log.push(format!("Disc inserted ({id}) - scanning and ripping automatically"));
+                self.auto_pending = true;
+                self.start_scan();
+            }
+            _ => {}
         }
     }
 
@@ -174,22 +231,37 @@ impl App {
                 if self.show.trim().is_empty() {
                     return Err("Enter the show's name".into());
                 }
-                let mut next = self.first_episode;
-                let mut items = Vec::new();
-                for (i, r) in self.rows.iter().enumerate().filter(|(_, r)| r.selected) {
-                    let count = r.episodes.max(1);
-                    items.push(RipItem {
+                // Numbering runs on from one title set to the next inside the pipeline.
+                let items: Vec<RipItem> = self
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.selected)
+                    .map(|(i, r)| RipItem {
                         title_set: i,
                         target: Target::Episodes {
                             show: self.show.trim().into(),
                             season: self.season,
-                            first_episode: next,
-                            count,
+                            first_episode: self.first_episode,
+                            count: r.episodes,
                         },
-                    });
-                    next += count as u32;
-                }
+                    })
+                    .collect();
                 if items.is_empty() { Err("Tick the title sets that hold episodes".into()) } else { Ok(items) }
+            }
+            Mode::Auto => {
+                let index = self.rows.iter().position(|r| r.selected).ok_or("Select the title set to rip")?;
+                if self.show.trim().is_empty() {
+                    return Err("Enter a name".into());
+                }
+                Ok(vec![RipItem {
+                    title_set: index,
+                    target: Target::Auto {
+                        name: self.show.trim().into(),
+                        season: self.season,
+                        first_episode: self.first_episode,
+                    },
+                }])
             }
         }
     }
@@ -197,12 +269,20 @@ impl App {
     fn on_scanned(&mut self, scan: DiscScan) {
         self.feature = disc::choose_feature(&scan.title_sets);
         self.rows =
-            (0..scan.title_sets.len()).map(|i| Row { selected: Some(i) == self.feature, episodes: 1 }).collect();
-        self.movie_title = library::clean_label(&scan.label);
-        self.show = self.movie_title.clone();
+            (0..scan.title_sets.len()).map(|i| Row { selected: Some(i) == self.feature, episodes: 0 }).collect();
+        let label = library::parse_label(&scan.label);
+        self.movie_title = label.name.clone();
+        self.show = label.name.clone();
         self.movie_year.clear();
+        self.season = label.season.unwrap_or(1);
+        let root = PathBuf::from(&self.settings.library_root);
+        self.first_episode = library::next_episode(&root, &self.show, self.season);
+
+        // Film unless the disc says otherwise:
+        // * three or more similar-length titles -> one episode each (TV);
+        // * the feature lists its episodes as separate program chains -> TV;
+        // * the label numbers a series or a disc -> decide from the video after ripping.
         self.mode = Mode::Movie;
-        // Three or more similar-length titles is almost always one episode each.
         if let Some(f) = self.feature {
             let main = scan.title_sets[f].duration();
             let similar = |d: f64| main > 0.0 && (d - main).abs() < main * 0.15;
@@ -211,9 +291,20 @@ impl App {
                 for (row, t) in self.rows.iter_mut().zip(&scan.title_sets) {
                     row.selected = similar(t.duration()) && disc::is_plausible(t);
                 }
+            } else if scan.title_sets[f].info.episode_lengths().len() >= 2 || label.season.is_some() {
+                self.mode = Mode::Tv;
+            } else if label.disc.is_some() {
+                self.mode = Mode::Auto;
             }
         }
         self.scan = Some(scan);
+
+        if std::mem::take(&mut self.auto_pending) {
+            self.start_rip();
+            if !self.busy {
+                self.log.push(format!("Auto-rip could not start: {}", self.status));
+            }
+        }
     }
 
     fn poll(&mut self) {
@@ -236,13 +327,15 @@ impl App {
                 }
             }
         }
-        if let Some(s) = scanned {
-            self.on_scanned(s);
-        }
         if finished {
             self.busy = false;
             self.rx = None;
             self.progress = 0.0;
+        }
+        match scanned {
+            Some(s) => self.on_scanned(s),
+            None if finished => self.auto_pending = false,
+            None => {}
         }
     }
 
@@ -258,7 +351,7 @@ impl App {
                 ui.end_row();
                 for (i, t) in scan.title_sets.iter().enumerate() {
                     match self.mode {
-                        Mode::Movie => {
+                        Mode::Movie | Mode::Auto => {
                             if ui.radio(self.rows[i].selected, "").clicked() {
                                 for (j, r) in self.rows.iter_mut().enumerate() {
                                     r.selected = j == i;
@@ -293,7 +386,13 @@ impl App {
                     ui.label(t.info.chapters().len().to_string());
                     if self.mode == Mode::Tv {
                         let row = &mut self.rows[i];
-                        ui.add_enabled(row.selected, egui::DragValue::new(&mut row.episodes).range(1..=30));
+                        ui.add_enabled(
+                            row.selected,
+                            egui::DragValue::new(&mut row.episodes)
+                                .range(0..=30)
+                                .custom_formatter(|n, _| if n == 0.0 { "auto".into() } else { format!("{n}") }),
+                        )
+                        .on_hover_text("auto = from the disc's episode chains, or long black gaps in the video");
                     }
                     ui.end_row();
                 }
@@ -310,8 +409,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll();
+        self.auto_rip_tick();
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        } else if self.settings.auto_rip {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
 
         egui::Panel::top("top").show(ui, |ui| {
@@ -334,6 +436,8 @@ impl eframe::App for App {
                 if ui.add_enabled(!self.busy, egui::Button::new("Eject")).clicked() {
                     tools::eject(&self.settings.drive);
                 }
+                ui.checkbox(&mut self.settings.auto_rip, "Auto-rip")
+                    .on_hover_text("Rip each disc as soon as it's inserted, then eject. Names come from the disc label; logs go to <library>\\.discreep-logs");
                 ui.separator();
                 ui.label("Library");
                 ui.add(egui::TextEdit::singleline(&mut self.settings.library_root).desired_width(220.0));
@@ -402,6 +506,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.mode, Mode::Movie, "🎬 Film");
                 ui.selectable_value(&mut self.mode, Mode::Tv, "📺 TV episodes");
+                ui.selectable_value(&mut self.mode, Mode::Auto, "✨ Decide after ripping");
             });
             ui.add_space(4.0);
             let root = PathBuf::from(&self.settings.library_root);
@@ -440,13 +545,20 @@ impl eframe::App for App {
                             }
                         }
                     });
-                    ui.small("A title holding several episodes is split at chapter marks backed by black frames.");
-                    let total: usize = self.rows.iter().filter(|r| r.selected).map(|r| r.episodes.max(1)).sum();
-                    if total > 0 {
-                        let last = self.first_episode + total as u32 - 1;
-                        let first_path = library::episode_path(&root, &self.show, self.season, self.first_episode);
-                        ui.small(format!("→ E{:02}–E{:02}, e.g. {}", self.first_episode, last, first_path.display()));
-                    }
+                    ui.small("Episodes set to auto are found from the disc's episode chains or long black gaps; anything that isn't episode-length goes to extras.");
+                    let first_path = library::episode_path(&root, &self.show, self.season, self.first_episode);
+                    ui.small(format!("→ from E{:02}, e.g. {}", self.first_episode, first_path.display()));
+                }
+                Mode::Auto => {
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        ui.add(egui::TextEdit::singleline(&mut self.show).desired_width(260.0));
+                        ui.label("Season if TV");
+                        ui.add(egui::DragValue::new(&mut self.season).range(0..=99));
+                        ui.label("First episode");
+                        ui.add(egui::DragValue::new(&mut self.first_episode).range(1..=999));
+                    });
+                    ui.small("Filed as TV if the video splits into three or more matching episodes, otherwise as a film.");
                 }
             }
             ui.add_space(8.0);

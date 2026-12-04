@@ -55,6 +55,81 @@ pub fn find_boundaries(total: f64, episodes: usize, chapters: &[f64], blacks: &[
     cuts
 }
 
+/// A black gap at least this long is a candidate episode break when nobody said how many
+/// episodes there are. Real breaks measured: Sherlock 11.5 s, Little Britain 12-13 s,
+/// Ricky Gervais 4.2 s, Life on Mars 4 s. Scene changes are typically under 2 s.
+const AUTO_MIN_BLACK: f64 = 3.0;
+/// No episode is shorter than this; it also keeps cuts away from the title's ends.
+const MIN_EPISODE: f64 = 15.0 * 60.0;
+
+/// Episode breaks found from the video alone: the longest black gaps, each at least
+/// `MIN_EPISODE` from the start, the end, and every other break. Cuts land where the gap
+/// ends, so each episode keeps its own fade-out and the next starts on its first frame.
+pub fn detect_breaks(total: f64, blacks: &[Black]) -> Vec<f64> {
+    let mut gaps: Vec<&Black> = blacks.iter().filter(|b| b.end - b.start >= AUTO_MIN_BLACK).collect();
+    gaps.sort_by(|a, b| (b.end - b.start).total_cmp(&(a.end - a.start)));
+    let mut cuts: Vec<f64> = Vec::new();
+    for g in gaps {
+        let at = g.end;
+        if at >= MIN_EPISODE && total - at >= MIN_EPISODE && cuts.iter().all(|c| (c - at).abs() >= MIN_EPISODE) {
+            cuts.push(at);
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts
+}
+
+/// Breaks from the disc's own per-episode program chains (`lengths`, in order), each snapped
+/// to the end of a black gap within 20 s if there is one.
+pub fn breaks_from_lengths(lengths: &[f64], blacks: &[Black]) -> Vec<f64> {
+    let mut at = 0.0;
+    let mut cuts = Vec::new();
+    for len in &lengths[..lengths.len().saturating_sub(1)] {
+        at += len;
+        let snapped = blacks
+            .iter()
+            .filter(|b| (b.end - at).abs() <= 20.0 || (b.start <= at && at <= b.end))
+            .min_by(|a, b| (a.end - at).abs().total_cmp(&(b.end - at).abs()))
+            .map_or(at, |b| b.end);
+        cuts.push(snapped);
+    }
+    cuts
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub start: f64,
+    pub end: f64,
+    /// False for a stretch that doesn't look like an episode - an extra run on after them.
+    pub episode: bool,
+}
+
+/// Split `[0, total)` at `cuts`. Parts within 20% of the median length are episodes;
+/// neighbouring parts that aren't are merged into one extra (Little Britain S1 disc 1 ran
+/// 74 min of extra sketches on after its 4 episodes, with a long black gap mid-way).
+pub fn classify(total: f64, cuts: &[f64]) -> Vec<Part> {
+    let mut bounds = vec![0.0];
+    bounds.extend(cuts);
+    bounds.push(total);
+    let parts: Vec<(f64, f64)> = bounds.windows(2).map(|w| (w[0], w[1])).collect();
+    let mut lens: Vec<f64> = parts.iter().map(|(a, b)| b - a).collect();
+    lens.sort_by(f64::total_cmp);
+    let median = lens[(lens.len() - 1) / 2];
+    let mut out: Vec<Part> = Vec::new();
+    for (start, end) in parts {
+        let episode = parts_len_ok(end - start, median);
+        match out.last_mut() {
+            Some(last) if !episode && !last.episode => last.end = end,
+            _ => out.push(Part { start, end, episode }),
+        }
+    }
+    out
+}
+
+fn parts_len_ok(len: f64, median: f64) -> bool {
+    len <= median * 1.2 && len >= median / 1.2
+}
+
 /// Guess how many episodes a title holds from its length and a typical episode length.
 pub fn guess_episodes(total: f64, typical_minutes: f64) -> usize {
     if typical_minutes <= 0.0 {
@@ -121,6 +196,49 @@ mod tests {
     #[test]
     fn nothing_to_go_on_splits_evenly() {
         assert_eq!(find_boundaries(300.0, 3, &[], &[]), vec![100.0, 200.0]);
+    }
+
+    #[test]
+    fn detects_little_britain_breaks_without_being_told_the_count() {
+        // Disc 1 of series 1 as one title: 12-13 s gaps after each episode's credits,
+        // short scene-change gaps elsewhere.
+        let blacks = vec![
+            b(1697.27, 1710.58),
+            b(3408.30, 3420.50),
+            b(5110.26, 5126.61),
+            b(6821.3, 6833.7),
+            b(8483.1, 8484.9),
+            b(8726.9, 8728.3),
+            b(8794.6, 8796.0),
+        ];
+        let cuts = detect_breaks(6837.0, &blacks);
+        assert_eq!(cuts.len(), 3, "{cuts:?}");
+        assert!((cuts[0] - 1710.58).abs() < 0.1 && (cuts[2] - 5126.61).abs() < 0.1);
+        assert!(classify(6837.0, &cuts).iter().all(|p| p.episode));
+    }
+
+    #[test]
+    fn a_film_has_no_breaks() {
+        // Scene-change blacks only, and a long fade a few minutes before the end.
+        let blacks = vec![b(1200.0, 1201.5), b(3000.0, 3002.0), b(6900.0, 6912.0)];
+        assert!(detect_breaks(7100.0, &blacks).is_empty());
+    }
+
+    #[test]
+    fn an_extra_after_the_episodes_is_kept_apart_and_whole() {
+        // Little Britain as ripped: 4 x 28.5 min, then 36 + 38 min of extras.
+        let cuts = [1710.6, 3420.5, 5126.6, 6833.7, 9019.0];
+        let parts = classify(11282.0, &cuts);
+        assert_eq!(parts.iter().filter(|p| p.episode).count(), 4);
+        assert_eq!(parts.last().unwrap(), &Part { start: 6833.7, end: 11282.0, episode: false });
+        assert!(classify(6000.0, &[]).iter().all(|p| p.episode));
+    }
+
+    #[test]
+    fn program_chains_give_breaks_snapped_to_black() {
+        let blacks = vec![b(1697.0, 1710.5), b(3409.0, 3420.0)];
+        let cuts = breaks_from_lengths(&[1705.0, 1712.0, 1700.0], &blacks);
+        assert_eq!(cuts, vec![1710.5, 3420.0]);
     }
 
     #[test]

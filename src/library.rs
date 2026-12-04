@@ -23,12 +23,51 @@ pub fn sanitise(name: &str) -> String {
     if s.is_empty() { "Untitled Disc".into() } else { s }
 }
 
-/// `THE_MATRIX_16X9LB_N_AMERICA` -> `The Matrix`. Conservative: only obvious noise goes.
-pub fn clean_label(label: &str) -> String {
-    let tokens: Vec<&str> = label.split(['_', '.', ' ']).filter(|t| !t.is_empty()).collect();
-    let kept: Vec<&str> = tokens.iter().copied().filter(|t| !NOISE.contains(&t.to_uppercase().as_str())).collect();
-    let kept = if kept.is_empty() { tokens } else { kept };
-    kept.iter()
+/// What a disc label says once the noise is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelInfo {
+    pub name: String,
+    pub season: Option<u32>,
+    pub disc: Option<u32>,
+}
+
+/// `LITTLE_BRITAIN_SERIES_1_DISC_2` -> name "Little Britain", season 1, disc 2.
+pub fn parse_label(label: &str) -> LabelInfo {
+    let tokens: Vec<&str> = label.split(['_', '.', ' ', '-']).filter(|t| !t.is_empty()).collect();
+    let numbered = regex::Regex::new(r"^(?i)(SERIES|SEASON|SER|S|DISC|DISK|DVD|D)(\d{1,2})$").unwrap();
+    let number = |t: Option<&&str>| t.and_then(|t| t.parse::<u32>().ok());
+    let (mut season, mut disc) = (None, None);
+    let mut kept = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i];
+        let upper = t.to_uppercase();
+        let (word, n, used) = if let Some(c) = numbered.captures(t) {
+            (c[1].to_uppercase(), c[2].parse().ok(), 1)
+        } else if matches!(upper.as_str(), "SERIES" | "SEASON" | "DISC" | "DISK") && number(tokens.get(i + 1)).is_some()
+        {
+            (upper.clone(), number(tokens.get(i + 1)), 2)
+        } else {
+            (String::new(), None, 0)
+        };
+        match word.as_str() {
+            "SERIES" | "SEASON" | "SER" | "S" => season = n,
+            "DISC" | "DISK" | "DVD" | "D" => disc = n,
+            _ => {
+                if !NOISE.contains(&upper.as_str()) {
+                    kept.push(t);
+                }
+                i += 1;
+                continue;
+            }
+        }
+        i += used;
+    }
+    if kept.is_empty() {
+        kept = tokens;
+    }
+    let name = kept
+        .iter()
         .map(|t| {
             if t.chars().all(|c| !c.is_lowercase()) {
                 let mut c = t.chars();
@@ -38,7 +77,27 @@ pub fn clean_label(label: &str) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    LabelInfo { name, season, disc }
+}
+
+/// `THE_MATRIX_16X9LB_N_AMERICA` -> `The Matrix`. Conservative: only obvious noise goes.
+pub fn clean_label(label: &str) -> String {
+    parse_label(label).name
+}
+
+/// The episode number after the highest one already filed for this show and season, so
+/// disc 2 of a season carries on where disc 1 stopped without anyone typing it.
+pub fn next_episode(root: &Path, show: &str, season: u32) -> u32 {
+    let dir = episode_path(root, show, season, 1).parent().map(Path::to_path_buf).unwrap_or_default();
+    let pattern = regex::Regex::new(&format!(r"(?i)S{season:02}E(\d+)")).unwrap();
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| pattern.captures(&e.file_name().to_string_lossy()).and_then(|c| c[1].parse::<u32>().ok()))
+        .max()
+        .map_or(1, |n| n + 1)
 }
 
 pub fn has_year(title: &str) -> bool {
@@ -58,6 +117,19 @@ pub fn episode_path(root: &Path, show: &str, season: u32, episode: u32) -> PathB
         .join(&safe)
         .join(format!("Season {season:02}"))
         .join(format!("{safe} S{season:02}E{episode:02}.mkv"))
+}
+
+/// `Shows/Show/extras/Show S01 extra 2.mkv` - Jellyfin lists these apart from episodes.
+pub fn extra_path(root: &Path, show: &str, season: u32, n: u32) -> PathBuf {
+    let safe = sanitise(show);
+    let mut stem = format!("{safe} S{season:02} extra {n}");
+    let mut k = n;
+    // Never overwrite an extra from an earlier disc of the same season.
+    while root.join("Shows").join(&safe).join("extras").join(format!("{stem}.mkv")).exists() {
+        k += 1;
+        stem = format!("{safe} S{season:02} extra {k}");
+    }
+    root.join("Shows").join(&safe).join("extras").join(format!("{stem}.mkv"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +187,29 @@ mod tests {
         assert_eq!(clean_label("THE_MATRIX_16X9LB_N_AMERICA"), "The Matrix");
         assert_eq!(clean_label("THE_MUMMY_RETURNS_UK"), "The Mummy Returns");
         assert_eq!(clean_label("KILL_BILL_VOL1"), "Kill Bill Vol1");
+    }
+
+    #[test]
+    fn reads_season_and_disc_from_labels() {
+        let p = parse_label("LITTLE_BRITAIN_DISC_1");
+        assert_eq!((p.name.as_str(), p.season, p.disc), ("Little Britain", None, Some(1)));
+        let p = parse_label("LIFE_ON_MARS_S2_D1");
+        assert_eq!((p.name.as_str(), p.season, p.disc), ("Life On Mars", Some(2), Some(1)));
+        let p = parse_label("THE_MIGHTY_BOOSH_SERIES_3_DISC2");
+        assert_eq!((p.name.as_str(), p.season, p.disc), ("The Mighty Boosh", Some(3), Some(2)));
+        assert_eq!(parse_label("SHERLOCK_SEASON1").season, Some(1));
+    }
+
+    #[test]
+    fn next_episode_continues_from_the_library() {
+        let root = std::env::temp_dir().join(format!("discreep-test-{}", std::process::id()));
+        assert_eq!(next_episode(&root, "Show", 1), 1);
+        let ep = episode_path(&root, "Show", 1, 4);
+        std::fs::create_dir_all(ep.parent().unwrap()).unwrap();
+        std::fs::write(&ep, b"").unwrap();
+        assert_eq!(next_episode(&root, "Show", 1), 5);
+        assert_eq!(next_episode(&root, "Show", 2), 1);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

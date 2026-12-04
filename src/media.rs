@@ -114,6 +114,7 @@ pub fn select_streams(
     streams: &[Stream],
     audio_langs: &[(usize, Option<String>)],
     subtitle_langs: &[(usize, Option<String>)],
+    commentary: &[usize],
     english_only: bool,
 ) -> Selection {
     let lang_for = |s: &Stream, table: &[(usize, Option<String>)], position: usize| -> Option<String> {
@@ -129,6 +130,10 @@ pub fn select_streams(
         let lang = lang_for(s, audio_langs, audio_pos);
         if s.is_malformed_audio() {
             sel.dropped.push(format!("audio #{} ({}) has no channels/sample rate - unmuxable stub", s.index, s.codec));
+            continue;
+        }
+        if english_only && commentary.contains(&s.ifo_index().unwrap_or(audio_pos)) {
+            sel.dropped.push(format!("audio #{} - commentary / audio description", s.index));
             continue;
         }
         sel.audio.push((s.index, lang));
@@ -152,6 +157,17 @@ pub fn select_streams(
         } else if sel.audio.len() > 1 {
             let rest = sel.audio.split_off(1);
             sel.dropped.extend(rest.iter().map(|(i, _)| format!("audio #{i} - untagged, kept only the first track")));
+        }
+        // One track to watch with. Discs often carry an unflagged English commentary after
+        // the main track; it is never the one with more channels and never listed first.
+        if sel.audio.len() > 1 {
+            let channels = |i: usize| streams.iter().find(|s| s.index == i).and_then(|s| s.channels).unwrap_or(0);
+            let best = sel.audio.iter().map(|(i, _)| channels(*i)).max().unwrap_or(0);
+            let pick = sel.audio.iter().position(|(i, _)| channels(*i) == best).unwrap_or(0);
+            let main = sel.audio.remove(pick);
+            sel.dropped
+                .extend(sel.audio.iter().map(|(i, _)| format!("audio #{i} - extra English track (commentary?)")));
+            sel.audio = vec![main];
         }
         let (keep, drop): (Vec<_>, Vec<_>) = sel.subtitles.into_iter().partition(|(_, l)| is_eng(l) || l.is_none());
         sel.dropped
@@ -285,16 +301,33 @@ pub fn detect_black(ffmpeg: &Path, file: &Path) -> Result<Vec<Black>> {
 }
 
 /// Cut `source` into `[start, end)` losslessly. `end` None runs to the end of the file.
-pub fn cut_args(source: &Path, dest: &Path, start: f64, end: Option<f64>) -> Vec<String> {
+/// Cut `[start, end)` out of a remuxed title, copying every stream. Chapters come from
+/// `chapters` (an ffmetadata file already shifted to the cut) - ffmpeg drops the source's
+/// own chapters from every cut that doesn't start at zero.
+pub fn cut_args(source: &Path, dest: &Path, start: f64, end: Option<f64>, chapters: Option<&Path>) -> Vec<String> {
     let mut a: Vec<String> = vec!["-hide_banner".into(), "-nostdin".into(), "-v".into(), "error".into()];
     a.extend(["-fflags".into(), "+genpts+igndts".into(), "-ss".into(), format!("{start:.3}")]);
     a.extend(["-i".into(), source.display().to_string()]);
+    if let Some(c) = chapters {
+        a.extend(["-i".into(), c.display().to_string()]);
+    }
     if let Some(e) = end {
         a.extend(["-t".into(), format!("{:.3}", e - start)]);
     }
     a.extend(["-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-c", "copy"].map(String::from));
+    if chapters.is_some() {
+        a.extend(["-map_chapters", "1"].map(String::from));
+    }
     a.extend(["-progress".into(), "pipe:1".into(), "-y".into(), dest.display().to_string()]);
     a
+}
+
+/// The title's chapter marks that fall inside `[start, end)`, shifted to start at zero.
+/// Always begins with a chapter at 0 so the episode's opening is navigable.
+pub fn chapters_within(chapters: &[f64], start: f64, end: f64) -> Vec<f64> {
+    let mut out = vec![0.0];
+    out.extend(chapters.iter().filter(|&&c| c > start + 5.0 && c < end - 5.0).map(|c| c - start));
+    out
 }
 
 #[cfg(test)]
@@ -329,7 +362,7 @@ mod tests {
         // Matrix Revolutions / Chamber of Secrets: a 0-channel AC-3 at 0x82 killed the remux.
         let streams =
             vec![s(0, "data", 0x1bf, 0), s(1, "video", 0x1e0, 0), s(2, "audio", 0x80, 6), s(3, "audio", 0x82, 0)];
-        let sel = select_streams(&streams, &[(0, Some("eng".into())), (2, Some("eng".into()))], &[], false);
+        let sel = select_streams(&streams, &[(0, Some("eng".into())), (2, Some("eng".into()))], &[], &[], false);
         assert_eq!(sel.video, Some(1));
         assert_eq!(sel.audio, vec![(2, Some("eng".into()))]);
         assert_eq!(sel.dropped.len(), 2);
@@ -340,7 +373,7 @@ mod tests {
         // ffmpeg discovered German (0x81) before English (0x80).
         let streams = vec![s(1, "audio", 0x81, 6), s(2, "audio", 0x80, 6)];
         let langs = [(0, Some("eng".into())), (1, Some("ger".into()))];
-        let sel = select_streams(&streams, &langs, &[], false);
+        let sel = select_streams(&streams, &langs, &[], &[], false);
         assert_eq!(sel.audio, vec![(1, Some("ger".into())), (2, Some("eng".into()))]);
     }
 
@@ -350,15 +383,46 @@ mod tests {
             vec![s(1, "audio", 0x80, 6), s(2, "audio", 0x81, 6), s(3, "subtitle", 0x20, 0), s(4, "subtitle", 0x21, 0)];
         let a = [(0, Some("eng".into())), (1, Some("ger".into()))];
         let sub = [(0, Some("ger".into())), (1, Some("eng".into()))];
-        let sel = select_streams(&streams, &a, &sub, true);
+        let sel = select_streams(&streams, &a, &sub, &[], true);
         assert_eq!(sel.audio, vec![(1, Some("eng".into()))]);
         assert_eq!(sel.subtitles, vec![(4, Some("eng".into()))]);
     }
 
     #[test]
+    fn chapters_are_shifted_into_each_episode() {
+        let ch = [0.0, 229.3, 1651.9, 1894.9, 2706.9];
+        assert_eq!(
+            chapters_within(&ch, 1710.6, 3420.5).iter().map(|c| c.round()).collect::<Vec<_>>(),
+            vec![0.0, 184.0, 996.0]
+        );
+        let args = cut_args(Path::new("a.mkv"), Path::new("b.mkv"), 10.0, Some(20.0), Some(Path::new("c.txt")));
+        assert!(args.windows(2).any(|w| w == ["-map_chapters", "1"]));
+    }
+
+    #[test]
+    fn english_only_drops_flagged_commentary() {
+        let streams = vec![s(1, "audio", 0x80, 2), s(2, "audio", 0x81, 6)];
+        let a = [(0, Some("eng".into())), (1, Some("eng".into()))];
+        let sel = select_streams(&streams, &a, &[], &[1], true);
+        assert_eq!(sel.audio, vec![(1, Some("eng".into()))]);
+    }
+
+    #[test]
+    fn english_only_keeps_one_english_track_when_commentary_is_unflagged() {
+        // Little Britain S1: two English stereo tracks, the second a commentary 5 dB quieter.
+        let streams = vec![s(1, "audio", 0x80, 2), s(2, "audio", 0x81, 2)];
+        let a = [(0, Some("eng".into())), (1, Some("eng".into()))];
+        let sel = select_streams(&streams, &a, &[], &[], true);
+        assert_eq!(sel.audio, vec![(1, Some("eng".into()))]);
+        // ...but a 5.1 main track listed second wins over a stereo first track.
+        let streams = vec![s(1, "audio", 0x80, 2), s(2, "audio", 0x81, 6)];
+        assert_eq!(select_streams(&streams, &a, &[], &[], true).audio, vec![(2, Some("eng".into()))]);
+    }
+
+    #[test]
     fn english_only_with_untagged_audio_keeps_first_track() {
         let streams = vec![s(1, "audio", 0x80, 6), s(2, "audio", 0x81, 2)];
-        let sel = select_streams(&streams, &[], &[], true);
+        let sel = select_streams(&streams, &[], &[], &[], true);
         assert_eq!(sel.audio.len(), 1);
         assert_eq!(sel.audio[0].0, 1);
     }

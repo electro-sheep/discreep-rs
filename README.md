@@ -26,20 +26,40 @@ and track languages taken from the disc's IFO files.
 
 ## Using it
 
-1. Pick the drive and click **Scan**. Every title set on the disc is listed with its size,
-   length, aspect ratio, bitrate, audio and subtitle languages, and chapter count. The main
-   feature is pre-selected.
-2. **Film:** type the real name and year, for example `The Matrix (1999)`. Disc labels are
-   truncated, and Jellyfin matches films on the year.
-3. **TV:** switch to TV, then enter the show, season and first episode number. Set the number
-   of episodes in each title, or use **Guess episodes per title** with a typical episode
-   length. TV mode is chosen automatically when the disc has three or more titles of similar
-   length.
-4. Click **Rip**. Progress, the log and a verification line appear at the bottom. The disc
-   ejects when the rip is done, so you can put in the next one.
+### Hands-off (Auto-rip, on by default)
 
-The options are English-only tracks (on by default), keeping the decrypted stream, and
-ejecting when done.
+Insert a disc and walk away. DISCReep notices the disc and scans it. It decides what the
+disc is, rips it, files it, checks it and ejects it, then waits for the next one.
+
+- **Names** come from the disc label: `LITTLE_BRITAIN_SERIES_1_DISC_2` becomes show
+  "Little Britain", season 1. Films have no year in their label, so add it afterwards
+  if Jellyfin doesn't match the film.
+- **Film or TV** is decided from the disc's structure:
+  - Three or more titles of similar length are one episode each.
+  - A title whose program chains list its episodes is split into those episodes.
+  - If the label numbers a series or a disc, the title is ripped first and then split
+    wherever the video divides into three or more episodes of matching length.
+  - Anything else is a film.
+- **Episode numbers** carry on from what is already in the library, so disc 2 of a
+  season starts where disc 1 stopped.
+- **Extras.** A stretch that isn't episode-length is filed in `Shows/<Show>/extras/`.
+  Little Britain S1 disc 1 had 74 minutes of extra sketches run on after its episodes.
+- **Logs.** Every rip writes a log to `<library>/.discreep-logs/`, including bad
+  sectors, dropped tracks, where each episode was cut, and each check result.
+
+### By hand
+
+1. Click **Scan**. Every title set on the disc is listed with its size, length, aspect
+   ratio, bitrate, languages and chapter count. The main feature is pre-selected.
+2. Choose **Film** and give the title and year, choose **TV** and give the show, season,
+   first episode and episodes per title (`auto` works them out), or choose **Decide after
+   ripping**.
+3. Click **Rip**.
+
+The options are English-only, keeping the decrypted stream, and ejecting when done.
+English-only keeps one English audio track to watch with: commentary and audio
+description are dropped, and so is any extra English track that isn't flagged. It keeps
+English subtitles, including forced ones.
 
 ## How it works
 
@@ -78,7 +98,15 @@ ejecting when done.
   longest black gap near the expected point is used, and failing that the nearest chapter,
   then an even split. The tests use timings from real discs: Sherlock, Life on Mars and
   The Ricky Gervais Show.
-- **Verification.** Every output is checked against the running time the disc reports.
+- **Episodes without a count.** A black gap of 3 s or more, at least 15 min from the
+  next one, is a break; real breaks measured 4-13 s. Parts within 20% of the median
+  length are episodes, and odd-length neighbours are merged into one extra. Each episode
+  gets its own chapters, because ffmpeg drops the chapters of every cut after the first.
+- **Commentary.** It is detected from the IFO's audio code extension (3/4 = director's
+  comments). Unflagged ones (Little Britain) are caught because English-only keeps a
+  single English track, the one with the most channels, listed first.
+- **Verification.** Every output is checked against the running time the disc reports,
+  and every episode against the length it was cut to.
   *Truncated* is a failure. *Longer than stated* is usually end credits or a timestamp gap,
   and is fine.
 - **Failed remuxes keep their stream.** If a remux fails, the decrypted stream is kept in
