@@ -6,6 +6,8 @@ pub mod accuraterip;
 pub mod cd;
 pub mod disc;
 pub mod dvdcss;
+pub mod films;
+pub mod identity;
 pub mod ifo;
 pub mod iso9660;
 pub mod library;

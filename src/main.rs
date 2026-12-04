@@ -6,8 +6,11 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use discreep::disc::{self, DiscScan};
+use discreep::films::{self, Film};
 use discreep::library;
-use discreep::pipeline::{self, CdPlan, CdScan, CdTrackPlan, DiscKind, Event, Options, RipItem, Target, Tools};
+use discreep::pipeline::{
+    self, CdPlan, CdScan, CdTrackPlan, DiscKind, Event, Options, PendingName, RipItem, Target, Tools,
+};
 use discreep::{dvdcss, split, tools};
 use eframe::egui;
 
@@ -182,6 +185,26 @@ struct App {
     /// The disc auto-rip last started on, so it isn't ripped twice.
     handled: Option<String>,
     auto_pending: bool,
+    /// The name the running rip will file under; kept in step with the fields above.
+    pending: PendingName,
+    /// The disc's label was a placeholder and nobody has named it yet: the rip waits.
+    name_needed: bool,
+    /// Wikidata's answer for the film's year, while it is being looked up.
+    film_lookup: Option<Receiver<Result<Vec<Film>, String>>>,
+    suggestions: Vec<Film>,
+    /// The disc's IFO fingerprint, to remember its name by once ripped.
+    fingerprint: String,
+}
+
+/// Look `name` up on Wikidata off the UI thread; the answer arrives on the receiver.
+fn spawn_film_lookup(name: String, minutes: f64, mastered: Option<u32>) -> Receiver<Result<Vec<Film>, String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let found =
+            films::search(&name).map(|f| films::rank(f, &name, minutes, mastered)).map_err(|e| format!("{e:#}"));
+        let _ = tx.send(found);
+    });
+    rx
 }
 
 impl App {
@@ -222,6 +245,11 @@ impl App {
             cd: None,
             handled: None,
             auto_pending: false,
+            pending: PendingName::default(),
+            name_needed: false,
+            film_lookup: None,
+            suggestions: vec![],
+            fingerprint: String::new(),
         }
     }
 
@@ -286,10 +314,14 @@ impl App {
             Ok(i) => i,
             Err(e) => return self.status = e,
         };
+        // A fresh slot per rip, filled now if the name is known and later if it isn't.
+        self.pending = PendingName::default();
+        self.sync_pending_name();
         let options = Options {
             english_only: self.settings.english_only,
             keep_stream: self.settings.keep_stream,
             eject_when_done: self.settings.eject_when_done,
+            name: Some(self.pending.clone()),
         };
         let (tx, rx) = channel();
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -317,6 +349,7 @@ impl App {
             english_only: self.settings.english_only,
             keep_stream: self.settings.keep_stream,
             eject_when_done: self.settings.eject_when_done,
+            name: None,
         };
         let (tx, rx) = channel();
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -413,7 +446,7 @@ impl App {
             Mode::Movie => {
                 let index = self.rows.iter().position(|r| r.selected).ok_or("Select the title set to rip")?;
                 let name = self.movie_title.trim();
-                if name.is_empty() {
+                if name.is_empty() && !self.name_needed {
                     return Err("Enter the film's title".into());
                 }
                 let title = match self.movie_year.trim() {
@@ -423,7 +456,7 @@ impl App {
                 Ok(vec![RipItem { title_set: index, target: Target::Movie { title } }])
             }
             Mode::Tv => {
-                if self.show.trim().is_empty() {
+                if self.show.trim().is_empty() && !self.name_needed {
                     return Err("Enter the show's name".into());
                 }
                 // Numbering runs on from one title set to the next inside the pipeline.
@@ -446,7 +479,7 @@ impl App {
             }
             Mode::Auto => {
                 let index = self.rows.iter().position(|r| r.selected).ok_or("Select the title set to rip")?;
-                if self.show.trim().is_empty() {
+                if self.show.trim().is_empty() && !self.name_needed {
                     return Err("Enter a name".into());
                 }
                 Ok(vec![RipItem {
@@ -461,12 +494,71 @@ impl App {
         }
     }
 
+    /// The name the disc will be filed under, from the fields: `Title (Year)` for a film.
+    fn current_name(&self) -> String {
+        match self.mode {
+            Mode::Movie => match (self.movie_title.trim(), self.movie_year.trim()) {
+                (t, "") => t.to_string(),
+                (t, y) => format!("{t} ({y})"),
+            },
+            Mode::Tv | Mode::Auto => self.show.trim().to_string(),
+        }
+    }
+
+    /// Hand the current name to the running rip - unless the disc still needs naming, in
+    /// which case the rip waits for it.
+    fn sync_pending_name(&self) {
+        let name = self.current_name();
+        self.pending.set((!self.name_needed && !name.is_empty()).then_some(name));
+    }
+
+    /// Wikidata's answer arrived: take the film it is sure of, otherwise offer the candidates.
+    fn poll_film_lookup(&mut self) {
+        let Some(rx) = &self.film_lookup else { return };
+        let Ok(found) = rx.try_recv() else { return };
+        self.film_lookup = None;
+        let minutes = self.feature.and_then(|f| self.scan.as_ref().map(|s| s.title_sets[f].duration() / 60.0));
+        match found {
+            Ok(ranked) => {
+                let sure = minutes.and_then(|m| films::confident(&ranked, &self.movie_title, m));
+                match sure {
+                    Some(f) if self.movie_year.trim().is_empty() => {
+                        self.log.push(format!("Wikidata: {} - filing under that", f.folder_name()));
+                        self.movie_title = f.title.clone();
+                        self.movie_year = f.year.map(|y| y.to_string()).unwrap_or_default();
+                    }
+                    _ if ranked.is_empty() => self.log.push("Wikidata: no film by that name".into()),
+                    _ => self.log.push(format!(
+                        "Wikidata: not sure which film - candidates: {}",
+                        ranked.iter().take(4).map(Film::folder_name).collect::<Vec<_>>().join(", ")
+                    )),
+                }
+                self.suggestions = ranked.into_iter().take(6).collect();
+            }
+            Err(e) => self.log.push(format!("Wikidata lookup failed: {e}")),
+        }
+    }
+
+    fn look_up_film(&mut self) {
+        let Some(scan) = &self.scan else { return };
+        let minutes = self.feature.map_or(0.0, |f| scan.title_sets[f].duration() / 60.0);
+        let mastered = scan.identity.created.as_deref().and_then(|d| d.get(..4)?.parse().ok());
+        self.suggestions.clear();
+        self.film_lookup = Some(spawn_film_lookup(self.movie_title.trim().to_string(), minutes, mastered));
+    }
+
     fn on_scanned(&mut self, scan: DiscScan) {
         self.cd = None;
+        self.suggestions.clear();
+        self.film_lookup = None;
+        self.fingerprint = scan.identity.fingerprint.clone();
         self.feature = disc::choose_feature(&scan.title_sets);
         self.rows =
             (0..scan.title_sets.len()).map(|i| Row { selected: Some(i) == self.feature, episodes: 0 }).collect();
-        let label = library::parse_label(&scan.label);
+        // The ISO label, unless it's a placeholder ("DVD_VIDEO") and the UDF names do better.
+        let best = scan.identity.best_name().unwrap_or_else(|| library::clean_label(&scan.label));
+        let label = library::parse_label(&best);
+        self.name_needed = library::is_generic_name(&label.name);
         self.movie_title = label.name.clone();
         self.show = label.name.clone();
         self.movie_year.clear();
@@ -500,7 +592,37 @@ impl App {
                 self.mode = Mode::Auto;
             }
         }
+        let root = PathBuf::from(&self.settings.library_root);
+        let known = library::recall_disc(&root, &self.fingerprint);
+        if let Some(k) = &known {
+            self.log.push(format!("Recognised this disc (fingerprint {}): {}", self.fingerprint, k.name));
+            self.name_needed = false;
+            if k.kind == "show" {
+                self.mode = Mode::Tv;
+                self.show = k.name.clone();
+                self.season = k.season.unwrap_or(self.season);
+                self.first_episode = library::next_episode(&root, &self.show, self.season);
+            } else {
+                self.mode = Mode::Movie;
+                let (title, year) = match k.name.rsplit_once(" (") {
+                    Some((t, y)) if y.len() == 5 && y.ends_with(')') => (t.to_string(), y[..4].to_string()),
+                    _ => (k.name.clone(), String::new()),
+                };
+                self.movie_title = title;
+                self.movie_year = year;
+            }
+        } else if self.name_needed {
+            self.movie_title.clear();
+            self.show.clear();
+            self.log.push(
+                "This disc's label is a placeholder - type the film's name (it can rip meanwhile and waits before filing)"
+                    .into(),
+            );
+        }
         self.scan = Some(scan);
+        if known.is_none() && !self.name_needed && self.mode == Mode::Movie {
+            self.look_up_film();
+        }
 
         if std::mem::take(&mut self.auto_pending) {
             self.start_rip();
@@ -526,6 +648,14 @@ impl App {
                 Event::CdScanned(c) => cd_scanned = Some(c),
                 Event::DriveOffset(o) => self.settings.cd_read_offset = Some(o),
                 Event::Done { ok, summary } => {
+                    if ok && self.scan.is_some() && !summary.starts_with("Scan") && !self.fingerprint.is_empty() {
+                        let disc = library::KnownDisc {
+                            kind: if self.mode == Mode::Movie { "movie" } else { "show" }.into(),
+                            name: self.current_name(),
+                            season: (self.mode != Mode::Movie).then_some(self.season),
+                        };
+                        library::remember_disc(&PathBuf::from(&self.settings.library_root), &self.fingerprint, disc);
+                    }
                     self.status = if ok { "Done.".into() } else { "Failed - see the log.".into() };
                     self.log.push(summary.clone());
                     self.last_result = Some((ok, summary));
@@ -616,6 +746,10 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll();
+        self.poll_film_lookup();
+        if self.busy {
+            self.sync_pending_name();
+        }
         self.auto_rip_tick();
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -740,6 +874,21 @@ impl eframe::App for App {
                 ui.label(if scan.encrypted { "· CSS encrypted" } else { "· not encrypted" });
             });
             ui.add_space(4.0);
+            if self.name_needed {
+                ui.colored_label(
+                    egui::Color32::from_rgb(220, 140, 40),
+                    "⚠ This disc's label doesn't say what it is. Type the name below and press \"Use this name\" - a rip already running waits for it before filing.",
+                );
+                ui.horizontal(|ui| {
+                    let ready = !library::is_generic_name(&self.current_name());
+                    if ui.add_enabled(ready, egui::Button::new("Use this name")).clicked() {
+                        self.name_needed = false;
+                        if self.mode == Mode::Movie && self.movie_year.trim().is_empty() {
+                            self.look_up_film();
+                        }
+                    }
+                });
+            }
             self.title_table(ui, &scan);
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -756,6 +905,30 @@ impl eframe::App for App {
                         ui.add(egui::TextEdit::singleline(&mut self.movie_title).desired_width(320.0));
                         ui.label("Year");
                         ui.add(egui::TextEdit::singleline(&mut self.movie_year).desired_width(60.0).hint_text("2004"));
+                    });
+                    ui.horizontal(|ui| {
+                        if self.film_lookup.is_some() {
+                            ui.spinner();
+                            ui.small("Looking the year up on Wikidata…");
+                        } else if ui
+                            .add_enabled(!self.movie_title.trim().is_empty(), egui::Button::new("Find year"))
+                            .on_hover_text("Search Wikidata for films of this name; the disc's running time picks between them")
+                            .clicked()
+                        {
+                            self.look_up_film();
+                        }
+                        let mut picked = None;
+                        for f in &self.suggestions {
+                            let mins = f.minutes.map(|m| format!(", {m:.0} min")).unwrap_or_default();
+                            if ui.small_button(f.folder_name()).on_hover_text(format!("Wikidata{mins}")).clicked() {
+                                picked = Some(f.clone());
+                            }
+                        }
+                        if let Some(f) = picked {
+                            self.movie_title = f.title;
+                            self.movie_year = f.year.map(|y| y.to_string()).unwrap_or_default();
+                            self.name_needed = false;
+                        }
                     });
                     if self.movie_year.trim().is_empty() {
                         ui.small("Jellyfin matches films on the year - add it if you can.");

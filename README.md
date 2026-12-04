@@ -46,8 +46,18 @@ Insert a disc and walk away. DISCReep notices the disc and scans it. It decides 
 disc is, rips it, files it, checks it and ejects it, then waits for the next one.
 
 - **Names** come from the disc label: `LITTLE_BRITAIN_SERIES_1_DISC_2` becomes show
-  "Little Britain", season 1. Films have no year in their label, so add it afterwards
-  if Jellyfin doesn't match the film.
+  "Little Britain", season 1.
+  - If the ISO label is a placeholder (`DVD_VIDEO`), the disc's UDF volume names are
+    tried next. If none of them says anything useful, the rip starts anyway and asks for
+    the name. Decrypting takes ~25 minutes, and the rip waits for the name only when it
+    is ready to file.
+  - **Years for films** come from Wikidata (free, no key). Several films can share a
+    title, so the disc's running time picks between them, allowing for the 4% PAL
+    speed-up. Films released after the disc was mastered are ruled out. If it isn't
+    sure, the candidates appear as buttons.
+  - **Discs are remembered.** Each disc's IFO files are hashed into a fingerprint and
+    stored with its name in `<library>/.discreep-discs.json`. The same disc (or another
+    copy of the same pressing) is named automatically next time.
 - **Film or TV** is decided from the disc's structure:
   - Three or more titles of similar length are one episode each.
   - A title whose program chains list its episodes is split into those episodes.
@@ -122,6 +132,8 @@ English subtitles, including forced ones.
 | Name files and verify running time | `library.rs` |
 | Worker-thread workflow | `pipeline.rs` |
 | Audio CD: table of contents, raw reads, disc ID (Windows + Linux) | `cd.rs` |
+| Disc names (ISO/UDF/provider) and fingerprint | `identity.rs` |
+| Film years from Wikidata | `films.rs` |
 | CD names and cover art | `musicbrainz.rs` |
 | CD verification and drive offset | `accuraterip.rs` |
 | GUI | `main.rs` |

@@ -91,6 +91,7 @@ pub struct DiscScan {
     pub label: String,
     pub encrypted: bool,
     pub title_sets: Vec<TitleSet>,
+    pub identity: crate::identity::DiscIdentity,
 }
 
 /// Group `VTS_nn_m.VOB` files into title sets, in part order, dropping menus (`_0`).
@@ -146,7 +147,8 @@ pub fn scan(css: &mut DvdCss, log: &mut dyn FnMut(String)) -> Result<DiscScan> {
             .unwrap_or_default();
         title_sets.push(TitleSet { number, vobs, info });
     }
-    Ok(DiscScan { label: volume.label, encrypted: css.is_scrambled(), title_sets })
+    let identity = crate::identity::read_identity(&mut |lba| css.read_plain_sector(lba), &files);
+    Ok(DiscScan { label: volume.label, encrypted: css.is_scrambled(), title_sets, identity })
 }
 
 /// Longest wins; among titles within 2% of the longest, widescreen wins (old discs carry

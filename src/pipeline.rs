@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -56,6 +56,60 @@ pub struct Options {
     pub english_only: bool,
     pub keep_stream: bool,
     pub eject_when_done: bool,
+    /// Where the rip reads the disc's name, if it may still be being typed (or looked up)
+    /// while the disc decrypts. None: the targets' names are final.
+    pub name: Option<PendingName>,
+}
+
+/// A name that can change while a rip runs. Decrypting takes ~25 minutes and needs no
+/// name, so a disc with a placeholder label starts at once and the name is read only when
+/// the result is filed - waiting there if nobody has given one yet.
+#[derive(Debug, Clone, Default)]
+pub struct PendingName(Arc<std::sync::Mutex<Option<String>>>);
+
+impl PendingName {
+    pub fn set(&self, name: Option<String>) {
+        if let Ok(mut g) = self.0.lock() {
+            *g = name.filter(|n| !n.trim().is_empty());
+        }
+    }
+    pub fn get(&self) -> Option<String> {
+        self.0.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+/// `target` with its film title or show name replaced.
+fn renamed(target: &Target, name: String) -> Target {
+    match target.clone() {
+        Target::Movie { .. } => Target::Movie { title: name },
+        Target::Episodes { season, first_episode, count, .. } => {
+            Target::Episodes { show: name, season, first_episode, count }
+        }
+        Target::Auto { season, first_episode, .. } => Target::Auto { name, season, first_episode },
+    }
+}
+
+/// The name to file under: from the pending slot, waiting for one if it's empty.
+fn final_target(ctx: &Ctx, item: &RipItem, options: &Options, step: &str) -> Result<Target> {
+    let Some(slot) = &options.name else { return Ok(item.target.clone()) };
+    let mut asked = false;
+    loop {
+        if let Some(name) = slot.get() {
+            if asked {
+                ctx.log(format!("  name given: {name}"));
+            }
+            return Ok(renamed(&item.target, name));
+        }
+        if ctx.cancel.load(Ordering::Relaxed) {
+            bail!("cancelled while waiting for the disc's name");
+        }
+        if !asked {
+            ctx.log("  decrypted - waiting for the disc's name (type it in the window)");
+            asked = true;
+        }
+        ctx.progress(1.0, format!("{step}: decrypted - waiting for a name"));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
 }
 
 #[derive(Debug)]
@@ -188,6 +242,9 @@ pub fn run_scan(tools: Tools, drive: String, kind: DiscKind, tx: Sender<Event>) 
                 scan.title_sets.len(),
                 if scan.encrypted { "CSS encrypted" } else { "not encrypted" }
             ));
+            for line in scan.identity.describe() {
+                ctx.log(format!("  {line}"));
+            }
             let _ = tx.send(Event::Scanned(scan));
             let _ = tx.send(Event::Done { ok: true, summary: "Scan complete".into() });
         }
@@ -277,7 +334,14 @@ fn rip_all(
             ctx.log("  no unreadable sectors");
         }
 
-        let result = match &item.target {
+        let target = match final_target(ctx, item, options, &step) {
+            Ok(t) => t,
+            Err(e) => {
+                ctx.log(format!("  kept decrypted stream: {}", stream.display()));
+                return Err(e);
+            }
+        };
+        let result = match &target {
             Target::Movie { title } => {
                 let dest = library::movie_path(root, title);
                 remux_and_verify(ctx, tools, ts, &stream, &dest, options, &step).map(|v| vec![format!("{title}: {v}")])
@@ -603,7 +667,6 @@ fn read_sectors(
     to: i64,
     progress: &mut dyn FnMut(u64),
 ) -> Result<Read> {
-    use std::sync::atomic::Ordering;
     let leadout = toc.audio_tracks().last().map_or(0, |t| t.start + t.sectors) as i64;
     let mut pcm = vec![0u8; (to - from) as usize * cd::RAW_SECTOR];
     let mut bad = 0u64;

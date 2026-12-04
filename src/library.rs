@@ -122,6 +122,76 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// Placeholder names that studios and authoring tools leave on discs. Never a title.
+pub fn is_generic_name(name: &str) -> bool {
+    const GENERIC: &[&str] = &[
+        "",
+        "video",
+        "dvd video",
+        "dvdvideo",
+        "dvd",
+        "dvd volume",
+        "dvdvolume",
+        "volume",
+        "new volume",
+        "disc",
+        "disk",
+        "untitled",
+        "untitled disc",
+        "movie",
+        "film",
+        "feature",
+        "main",
+        "title",
+        "cdrom",
+        "cd rom",
+        "dvd rom",
+        "dvdrom",
+        "audio cd",
+        "video ts",
+        "vts",
+        "no name",
+        "noname",
+        "label",
+        "volume label",
+    ];
+    let n = name.trim().to_lowercase();
+    GENERIC.contains(&n.as_str()) || n.chars().filter(|c| c.is_alphabetic()).count() < 2
+}
+
+/// Discs already named, by fingerprint: `<library>/.discreep-discs.json`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KnownDisc {
+    /// "movie" or "show".
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub season: Option<u32>,
+}
+
+fn known_discs_file(root: &Path) -> PathBuf {
+    root.join(".discreep-discs.json")
+}
+
+pub fn recall_disc(root: &Path, fingerprint: &str) -> Option<KnownDisc> {
+    let text = std::fs::read_to_string(known_discs_file(root)).ok()?;
+    let map: std::collections::BTreeMap<String, KnownDisc> = serde_json::from_str(&text).ok()?;
+    map.get(fingerprint).cloned()
+}
+
+pub fn remember_disc(root: &Path, fingerprint: &str, disc: KnownDisc) {
+    if fingerprint.is_empty() {
+        return;
+    }
+    let path = known_discs_file(root);
+    let mut map: std::collections::BTreeMap<String, KnownDisc> =
+        std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    map.insert(fingerprint.to_string(), disc);
+    if let Ok(text) = serde_json::to_string_pretty(&map) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
 /// The episode number after the highest one already filed for this show and season, so
 /// disc 2 of a season carries on where disc 1 stopped without anyone typing it.
 pub fn next_episode(root: &Path, show: &str, season: u32) -> u32 {
@@ -257,6 +327,26 @@ mod tests {
         assert_eq!(match_show(&root, "Sherlock").as_deref(), Some("Sherlock"));
         assert_eq!(match_show(&root, "Great Britain"), None);
         assert_eq!(match_show(&root, "Shrek"), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn spots_placeholder_names() {
+        assert!(is_generic_name(&clean_label("DVD_VIDEO")));
+        assert!(is_generic_name(&clean_label("DVDVOLUME")));
+        assert!(is_generic_name("  "));
+        assert!(!is_generic_name("Evolution"));
+        assert!(!is_generic_name("Up"));
+    }
+
+    #[test]
+    fn remembers_named_discs_by_fingerprint() {
+        let root = std::env::temp_dir().join(format!("discreep-known-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(recall_disc(&root, "abc"), None);
+        let disc = KnownDisc { kind: "movie".into(), name: "Evolution (2001)".into(), season: None };
+        remember_disc(&root, "abc", disc.clone());
+        assert_eq!(recall_disc(&root, "abc"), Some(disc));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
