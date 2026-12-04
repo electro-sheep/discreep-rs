@@ -322,6 +322,26 @@ pub fn cut_args(source: &Path, dest: &Path, start: f64, end: Option<f64>, chapte
     a
 }
 
+/// A tag from a media file's container metadata, matched case-insensitively. None if the
+/// file or tag doesn't exist.
+pub fn file_tag(ffprobe: &Path, file: &Path, key: &str) -> Option<String> {
+    if !file.is_file() {
+        return None;
+    }
+    let out = quiet_command(ffprobe)
+        .args(["-v", "error", "-show_entries", "format_tags", "-of", "json"])
+        .arg(file)
+        .output()
+        .ok()?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    json["format"]["tags"]
+        .as_object()?
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .and_then(|(_, v)| v.as_str())
+        .map(String::from)
+}
+
 /// ffmpeg reading raw CD audio (16-bit little-endian stereo, 44.1 kHz) on stdin and writing
 /// FLAC with the given Vorbis comment tags.
 pub fn flac_args(dest: &Path, tags: &[(&str, String)]) -> Vec<String> {

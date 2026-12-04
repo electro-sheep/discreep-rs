@@ -8,6 +8,7 @@ use std::sync::mpsc::Sender;
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use crate::accuraterip;
 use crate::cd;
 use crate::disc::{self, DiscScan, TitleSet};
 use crate::dvdcss::DvdCss;
@@ -60,10 +61,18 @@ pub struct Options {
 #[derive(Debug)]
 pub enum Event {
     Log(String),
-    Progress { fraction: f32, label: String },
+    Progress {
+        fraction: f32,
+        label: String,
+    },
     Scanned(DiscScan),
     CdScanned(CdScan),
-    Done { ok: bool, summary: String },
+    /// The drive's read offset was worked out; remember it.
+    DriveOffset(i32),
+    Done {
+        ok: bool,
+        summary: String,
+    },
 }
 
 /// An audio CD: its tracks, and what MusicBrainz knows about it.
@@ -92,6 +101,12 @@ pub struct CdPlan {
     pub discs: u32,
     pub release_id: Option<String>,
     pub tracks: Vec<CdTrackPlan>,
+    /// The whole disc's layout: AccurateRip keys on it.
+    pub toc: cd::Toc,
+    /// Samples the drive reads early (+) or late (-); None = detect from AccurateRip.
+    pub read_offset: Option<i32>,
+    /// Read every track AccurateRip can't vouch for twice and compare.
+    pub secure: bool,
 }
 
 struct Ctx<'a> {
@@ -117,11 +132,29 @@ impl Ctx<'_> {
     }
 }
 
-pub fn run_scan(tools: Tools, drive: String, tx: Sender<Event>) {
+/// What to treat the disc in the drive as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum DiscKind {
+    /// Audio CD if the table of contents says so, otherwise DVD.
+    #[default]
+    Auto,
+    Dvd,
+    Cd,
+}
+
+pub fn run_scan(tools: Tools, drive: String, kind: DiscKind, tx: Sender<Event>) {
     let ctx = Ctx { tx: &tx, cancel: &AtomicBool::new(false), log_file: None };
     ctx.progress(0.0, format!("Scanning {drive}..."));
     // An audio CD has no filesystem to scan - recognise it by its table of contents.
-    if let Ok(toc) = cd::CdDrive::open(&drive).and_then(|d| d.read_toc())
+    let toc = if kind == DiscKind::Dvd { None } else { cd::CdDrive::open(&drive).and_then(|d| d.read_toc()).ok() };
+    if kind == DiscKind::Cd && !toc.as_ref().is_some_and(|t| t.is_audio_cd()) {
+        let _ = tx.send(Event::Done {
+            ok: false,
+            summary: "Scan failed: no audio CD in the drive (set Disc to Auto or DVD for a DVD)".into(),
+        });
+        return;
+    }
+    if let Some(toc) = toc
         && toc.is_audio_cd()
     {
         ctx.log(format!("{drive}: audio CD, {} tracks, {:.1} min", toc.audio_tracks().len(), toc.seconds() / 60.0));
@@ -519,10 +552,154 @@ pub fn run_cd_rip(
     let _ = tx.send(Event::Done { ok, summary });
 }
 
-fn rip_cd(ctx: &Ctx, tools: &Tools, drive: &str, root: &Path, plan: &CdPlan) -> Result<Vec<String>> {
-    use std::io::{Read, Write};
-    use std::process::Stdio;
+/// What AccurateRip said about one track.
+#[derive(Debug, Clone, PartialEq)]
+enum Verdict {
+    /// Matches this many other people's rips: bit-perfect.
+    Verified(u8),
+    /// No match, but two reads agreed - probably a pressing nobody has submitted.
+    Consistent,
+    /// No match and the reads disagreed or failed.
+    Unverified,
+    /// AccurateRip has nothing for this track, and it was read once.
+    Unknown,
+}
+
+impl Verdict {
+    fn tag(&self) -> String {
+        match self {
+            Verdict::Verified(c) => format!("verified, confidence {c}"),
+            Verdict::Consistent => "consistent (read twice, identical; not in AccurateRip)".into(),
+            Verdict::Unverified => "UNVERIFIED".into(),
+            Verdict::Unknown => "not in AccurateRip".into(),
+        }
+    }
+    /// Good enough to skip on a re-rip.
+    fn trusted(tag: &str) -> bool {
+        tag.starts_with("verified") || tag.starts_with("consistent")
+    }
+}
+
+/// Raw audio sectors read off the disc, with what went wrong.
+struct Read {
+    pcm: Vec<u8>,
+    bad: u64,
+}
+
+/// Sectors outside the disc read as silence - the first and last tracks' checksums skip
+/// them anyway.
+const MARGIN_SECTORS: u32 = 4;
+/// This many unreadable sectors in a row (4 s of audio) means the drive may have lost the
+/// disc; check before grinding on.
+const LOST_STREAK: u64 = 4 * 75;
+/// Past this (30 s unreadable) the disc is too damaged here to carry on.
+const DAMAGED_STREAK: u64 = 30 * 75;
+
+fn read_sectors(
+    ctx: &Ctx,
+    device: &cd::CdDrive,
+    toc: &cd::Toc,
+    from: i64,
+    to: i64,
+    progress: &mut dyn FnMut(u64),
+) -> Result<Read> {
     use std::sync::atomic::Ordering;
+    let leadout = toc.audio_tracks().last().map_or(0, |t| t.start + t.sectors) as i64;
+    let mut pcm = vec![0u8; (to - from) as usize * cd::RAW_SECTOR];
+    let mut bad = 0u64;
+    let mut streak = 0u64;
+    let mut lba = from;
+    while lba < to {
+        if ctx.cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        let count = (cd::READ_CHUNK as i64).min(to - lba) as u32;
+        let off = (lba - from) as usize * cd::RAW_SECTOR;
+        let chunk = &mut pcm[off..off + count as usize * cd::RAW_SECTOR];
+        if lba >= 0 && lba + count as i64 <= leadout {
+            let failed = read_audio_with_retry(device, lba as u32, count, chunk);
+            bad += failed;
+            streak = if failed == count as u64 { streak + failed } else { failed };
+            if streak >= LOST_STREAK && device.read_toc().is_err() {
+                bail!(
+                    "the drive stopped reading the disc (at {:.0}:{:02.0}). Clean the disc, reinsert it and rip again - finished tracks are kept and skipped",
+                    lba as f64 / 75.0 / 60.0,
+                    (lba as f64 / 75.0) % 60.0
+                );
+            }
+            if streak >= DAMAGED_STREAK {
+                bail!("30 seconds in a row would not read - the disc is too damaged at this point");
+            }
+        } else {
+            // Partly outside the disc: read what's inside one sector at a time.
+            for k in 0..count as i64 {
+                let at = lba + k;
+                if at >= 0 && at < leadout {
+                    let sector = &mut chunk[k as usize * cd::RAW_SECTOR..(k as usize + 1) * cd::RAW_SECTOR];
+                    bad += read_audio_with_retry(device, at as u32, 1, sector);
+                }
+            }
+        }
+        lba += count as i64;
+        progress(count as u64);
+    }
+    Ok(Read { pcm, bad })
+}
+
+/// Read a chunk; on failure retry it, then sector by sector, silencing only what never
+/// reads. Returns how many sectors were silenced.
+fn read_audio_with_retry(device: &cd::CdDrive, lba: u32, count: u32, buf: &mut [u8]) -> u64 {
+    for _ in 0..2 {
+        if device.read_audio(lba, count, buf).is_ok() {
+            return 0;
+        }
+    }
+    let mut bad = 0;
+    for k in 0..count {
+        let sector = &mut buf[k as usize * cd::RAW_SECTOR..(k as usize + 1) * cd::RAW_SECTOR];
+        if !(0..3).any(|_| device.read_audio(lba + k, 1, sector).is_ok()) {
+            sector.fill(0);
+            bad += 1;
+        }
+    }
+    bad
+}
+
+/// Where a re-read disagrees with the first, keep reading those sectors until some value
+/// turns up twice. Returns the number of sectors that never settled.
+fn settle_differences(device: &cd::CdDrive, from: i64, first: &mut Read, second: &Read) -> u64 {
+    let mut unsettled = 0;
+    let sectors = first.pcm.len() / cd::RAW_SECTOR;
+    for k in 0..sectors {
+        let range = k * cd::RAW_SECTOR..(k + 1) * cd::RAW_SECTOR;
+        if first.pcm[range.clone()] == second.pcm[range.clone()] {
+            continue;
+        }
+        let lba = from + k as i64;
+        let mut seen: Vec<Vec<u8>> = vec![first.pcm[range.clone()].to_vec(), second.pcm[range.clone()].to_vec()];
+        let mut settled = None;
+        let mut buf = vec![0u8; cd::RAW_SECTOR];
+        for _ in 0..6 {
+            if lba < 0 || device.read_audio(lba as u32, 1, &mut buf).is_err() {
+                continue;
+            }
+            if seen.contains(&buf) {
+                settled = Some(buf.clone());
+                break;
+            }
+            seen.push(buf.clone());
+        }
+        match settled {
+            Some(v) => first.pcm[range].copy_from_slice(&v),
+            None => unsettled += 1,
+        }
+    }
+    unsettled
+}
+
+fn rip_cd(ctx: &Ctx, tools: &Tools, drive: &str, root: &Path, plan: &CdPlan) -> Result<Vec<String>> {
+    use std::io::{Read as _, Write};
+    use std::process::Stdio;
 
     let device = cd::CdDrive::open(drive)?;
     let dir = library::album_dir(root, &plan.artist, &plan.album);
@@ -538,23 +715,116 @@ fn rip_cd(ctx: &Ctx, tools: &Tools, drive: &str, root: &Path, plan: &CdPlan) -> 
         }
     }
 
+    let db = match accuraterip::lookup(&plan.toc) {
+        Ok(Some(db)) => {
+            let most = db.tracks.iter().map(|t| t.len()).max().unwrap_or(0);
+            ctx.log(format!("  AccurateRip: disc found, up to {most} submissions per track"));
+            Some(db)
+        }
+        Ok(None) => {
+            ctx.log("  AccurateRip: nobody has submitted this disc - tracks are read twice and compared instead");
+            None
+        }
+        Err(e) => {
+            ctx.log(format!("  {e:#} - tracks are read twice and compared instead"));
+            None
+        }
+    };
+    let mut offset = plan.read_offset;
+    match offset {
+        Some(o) => ctx.log(format!("  drive read offset: {o:+} samples")),
+        None => ctx.log("  drive read offset not known yet - will detect it from AccurateRip"),
+    }
+
+    let audio = plan.toc.audio_tracks();
+    let (first_no, last_no) = (audio.first().map_or(1, |t| t.number), audio.last().map_or(1, |t| t.number));
+    let margin = MARGIN_SECTORS as usize * accuraterip::SAMPLES_PER_SECTOR;
     let total: u64 = plan.tracks.iter().map(|t| t.track.sectors as u64).sum();
-    let last = plan.tracks.iter().map(|t| t.track.number).max().unwrap_or(1);
     let mut done = 0u64;
     let mut lines = Vec::new();
-    let mut buf = vec![0u8; cd::READ_CHUNK as usize * cd::RAW_SECTOR];
+    let mut damaged = Vec::new();
     for (i, t) in plan.tracks.iter().enumerate() {
         let n = t.track.number;
+        let index = audio.iter().position(|a| a.number == n).unwrap_or(i);
         let dest = library::track_path(root, &plan.artist, &plan.album, plan.disc, plan.discs, n, &t.title);
+
+        if let Some(tag) = media::file_tag(&tools.ffprobe, &dest, "ACCURATERIP").filter(|t| Verdict::trusted(t)) {
+            let line = format!("{n:02} {}: already ripped ({tag}) - skipped", t.title);
+            ctx.log(format!("  {line}"));
+            lines.push(line);
+            done += t.track.sectors as u64;
+            continue;
+        }
+
+        let label = format!("Track {}/{}: {}", i + 1, plan.tracks.len(), t.title);
+        let from = t.track.start as i64 - MARGIN_SECTORS as i64;
+        let to = (t.track.start + t.track.sectors) as i64 + MARGIN_SECTORS as i64;
+        let started = std::time::Instant::now();
+        let mut read_so_far = 0u64;
+        let mut first_read = read_sectors(ctx, &device, &plan.toc, from, to, &mut |c| {
+            read_so_far += c;
+            let speed = read_so_far as f64 / 75.0 / started.elapsed().as_secs_f64().max(0.01);
+            ctx.progress(
+                (done + read_so_far.min(t.track.sectors as u64)) as f32 / total.max(1) as f32,
+                format!("{label} - {speed:.1}x"),
+            );
+        })?;
+        done += t.track.sectors as u64;
+
+        let (is_first, is_last) = (n == first_no, n == last_no);
+        let len = t.track.sectors as usize * accuraterip::SAMPLES_PER_SECTOR;
+        let check = |pcm: &[u8], offset: i32| {
+            let s = accuraterip::samples(pcm);
+            let w = &s[(margin as i32 + offset) as usize..][..len];
+            accuraterip::checksums(w, is_first, is_last)
+        };
+        if offset.is_none()
+            && let Some(db) = &db
+            && db.knows(index)
+        {
+            let s = accuraterip::samples(&first_read.pcm);
+            if let Some(o) = accuraterip::find_offset(&s, margin, len, is_first, is_last, &db.tracks[index]) {
+                ctx.log(format!("  drive read offset detected: {o:+} samples (matched AccurateRip on track {n})"));
+                let _ = ctx.tx.send(Event::DriveOffset(o));
+                offset = Some(o);
+            }
+        }
+        let o = offset.unwrap_or(0).clamp(-(margin as i32), margin as i32);
+        let lookup = |v: (u32, u32)| db.as_ref().and_then(|d| d.matches(index, v.0, v.1));
+        let known = db.as_ref().is_some_and(|d| d.knows(index));
+
+        let mut verdict = match lookup(check(&first_read.pcm, o)) {
+            Some(c) => Verdict::Verified(c),
+            None => Verdict::Unknown,
+        };
+        let mut unsettled = first_read.bad;
+        // Second opinion: a known track that doesn't match, any read error, or (secure
+        // mode) a track AccurateRip can't vouch for.
+        let reread = !matches!(verdict, Verdict::Verified(_)) && (known || first_read.bad > 0 || plan.secure);
+        if reread {
+            ctx.progress(done as f32 / total.max(1) as f32, format!("{label} - reading again to compare"));
+            let second = read_sectors(ctx, &device, &plan.toc, from, to, &mut |_| {})?;
+            let identical = second.pcm == first_read.pcm && first_read.bad == 0 && second.bad == 0;
+            unsettled = if identical { 0 } else { settle_differences(&device, from, &mut first_read, &second) };
+            verdict = match lookup(check(&first_read.pcm, o)) {
+                Some(c) => Verdict::Verified(c),
+                None if unsettled == 0 => Verdict::Consistent,
+                None => Verdict::Unverified,
+            };
+        }
+
+        let start = (margin as i32 + o) as usize * 4;
+        let pcm = &first_read.pcm[start..start + len * 4];
         let tags = [
             ("title", t.title.clone()),
             ("artist", t.artist.clone()),
             ("album", plan.album.clone()),
             ("album_artist", plan.artist.clone()),
             ("date", plan.year.clone().unwrap_or_default()),
-            ("track", format!("{n}/{last}")),
+            ("track", format!("{n}/{last_no}")),
             ("disc", format!("{}/{}", plan.disc, plan.discs)),
             ("MUSICBRAINZ_ALBUMID", plan.release_id.clone().unwrap_or_default()),
+            ("ACCURATERIP", verdict.tag()),
         ];
         let mut child = crate::tools::quiet_command(&tools.ffmpeg)
             .args(media::flac_args(&dest, &tags))
@@ -563,71 +833,41 @@ fn rip_cd(ctx: &Ctx, tools: &Tools, drive: &str, root: &Path, plan: &CdPlan) -> 
             .stderr(Stdio::piped())
             .spawn()
             .context("could not run ffmpeg")?;
-        let mut stdin = child.stdin.take().expect("piped");
-        let started = std::time::Instant::now();
-        let mut bad = 0u64;
-        let mut lba = t.track.start;
-        let end = t.track.start + t.track.sectors;
-        let mut write_failed = false;
-        while lba < end {
-            if ctx.cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_file(&dest);
-                return Err(anyhow!("cancelled"));
-            }
-            let count = cd::READ_CHUNK.min(end - lba);
-            let bytes = count as usize * cd::RAW_SECTOR;
-            read_audio_with_retry(&device, lba, count, &mut buf[..bytes], &mut bad);
-            if stdin.write_all(&buf[..bytes]).is_err() {
-                write_failed = true;
-                break;
-            }
-            lba += count;
-            done += count as u64;
-            let speed = (lba - t.track.start) as f64 / 75.0 / started.elapsed().as_secs_f64().max(0.01);
-            ctx.progress(
-                done as f32 / total.max(1) as f32,
-                format!("Track {}/{}: {} - {speed:.1}x", i + 1, plan.tracks.len(), t.title),
-            );
-        }
-        drop(stdin);
+        let written = child.stdin.take().expect("piped").write_all(pcm);
         let mut errors = String::new();
         if let Some(mut e) = child.stderr.take() {
             let _ = e.read_to_string(&mut errors);
         }
         let status = child.wait()?;
-        if write_failed || !status.success() {
+        if written.is_err() || !status.success() {
             bail!("ffmpeg failed on track {n}: {}", errors.lines().last().unwrap_or("no message"));
         }
-
         let (_, duration) = media::probe(&tools.ffprobe, &dest)?;
-        let (integrity, verdict) = library::verify(t.track.seconds(), duration);
-        let damaged = if bad > 0 { format!(", {bad} unreadable sector(s) silenced") } else { String::new() };
-        let line = format!("{n:02} {}: {verdict}{damaged}", t.title);
-        ctx.log(format!("  {line}"));
+        let (integrity, length) = library::verify(t.track.seconds(), duration);
         if integrity == Integrity::Truncated {
-            bail!("{line}");
+            bail!("{n:02} {}: {length}", t.title);
         }
+
+        let line = match &verdict {
+            Verdict::Verified(c) => format!("{n:02} {}: AccurateRip verified (confidence {c})", t.title),
+            Verdict::Consistent => format!("{n:02} {}: read twice, identical - not in AccurateRip", t.title),
+            Verdict::Unknown => format!("{n:02} {}: not in AccurateRip, read once", t.title),
+            Verdict::Unverified => {
+                damaged.push(n);
+                format!("{n:02} {}: DAMAGED - {unsettled} sector(s) could not be read reliably", t.title)
+            }
+        };
+        ctx.log(format!("  {line} [{:.1}x]", t.track.seconds() / started.elapsed().as_secs_f64().max(0.01)));
         lines.push(line);
+    }
+    if !damaged.is_empty() {
+        bail!(
+            "{}\n{} damaged track(s): {}. Clean the disc and rip again - verified tracks are skipped.",
+            lines.join("\n"),
+            damaged.len(),
+            damaged.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
+        );
     }
     lines.push(format!("{} tracks -> {}", plan.tracks.len(), dir.display()));
     Ok(lines)
-}
-
-/// A scratched sector usually reads on a second or third try. If a whole chunk keeps
-/// failing, retry sector by sector and silence only the ones that never read.
-fn read_audio_with_retry(device: &cd::CdDrive, lba: u32, count: u32, buf: &mut [u8], bad: &mut u64) {
-    for _ in 0..3 {
-        if device.read_audio(lba, count, buf).is_ok() {
-            return;
-        }
-    }
-    for k in 0..count {
-        let sector = &mut buf[k as usize * cd::RAW_SECTOR..(k as usize + 1) * cd::RAW_SECTOR];
-        if !(0..5).any(|_| device.read_audio(lba + k, 1, sector).is_ok()) {
-            sector.fill(0);
-            *bad += 1;
-        }
-    }
 }

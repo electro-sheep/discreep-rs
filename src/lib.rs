@@ -2,6 +2,7 @@
 //!
 //! The library holds all disc, media and naming logic; `main.rs` is only the GUI.
 
+pub mod accuraterip;
 pub mod cd;
 pub mod disc;
 pub mod dvdcss;

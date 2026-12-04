@@ -72,10 +72,28 @@ and all of them can be edited. **Rip CD** then writes:
   MusicBrainz album ID, which Jellyfin uses to match.
 - **Cover:** `folder.jpg` from the Cover Art Archive.
 
-A read error is retried, first in chunks and then sector by sector. Only sectors that never
-read are silenced, and the log counts them. Every track is checked against its length on
-the disc. With Auto-rip on, a CD that MusicBrainz knows is ripped without any clicks. An
-unknown one waits for you to type the names.
+**Accuracy, the way EAC and dBpoweramp do it:**
+
+- **AccurateRip.** Every track is checked against checksums submitted by other people who
+  ripped the same CD. A match means the track is bit-for-bit identical to theirs: proof,
+  not a guess. The log and the FLAC's `ACCURATERIP` tag record the result and the number
+  of matching rips.
+- **Drive offset.** Every drive model reads audio a few samples early or late. The offset
+  is found automatically, by sliding the checksum until it matches AccurateRip, then
+  remembered and applied. It's shown under Settings, with a Re-detect button. The hp
+  SN-208FB measured 0.
+- **Re-reads.** A track that doesn't match, that had read errors, or that AccurateRip
+  doesn't know (in secure mode, on by default) is read a second time. Where the two
+  reads differ, those sectors are read again until a value repeats.
+- **Damage is flagged, not hidden.** A track that never reads reliably is reported as
+  DAMAGED and the rip ends as failed, so nothing silently ships with gaps.
+- **Lost disc.** If the drive stops reading the disc, the rip stops with a clear message
+  instead of writing minutes of silence.
+- **Resume.** Tracks already ripped and verified (or read twice identically) are skipped,
+  so after cleaning a scratched disc only the bad tracks are read again.
+
+The **Disc** selector in the top bar is Auto-detect by default, which tells a CD from a DVD
+by its table of contents. Choose DVD or Audio CD to override it.
 
 ### By hand
 
@@ -105,6 +123,7 @@ English subtitles, including forced ones.
 | Worker-thread workflow | `pipeline.rs` |
 | Audio CD: table of contents, raw reads, disc ID (Windows + Linux) | `cd.rs` |
 | CD names and cover art | `musicbrainz.rs` |
+| CD verification and drive offset | `accuraterip.rs` |
 | GUI | `main.rs` |
 
 ## Lessons baked in from real discs

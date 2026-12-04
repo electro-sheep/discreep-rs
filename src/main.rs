@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use discreep::disc::{self, DiscScan};
 use discreep::library;
-use discreep::pipeline::{self, CdPlan, CdScan, CdTrackPlan, Event, Options, RipItem, Target, Tools};
+use discreep::pipeline::{self, CdPlan, CdScan, CdTrackPlan, DiscKind, Event, Options, RipItem, Target, Tools};
 use discreep::{dvdcss, split, tools};
 use eframe::egui;
 
@@ -32,6 +32,11 @@ struct Settings {
     typical_episode_minutes: f64,
     /// Rip every disc as soon as it's inserted, with names worked out from the disc.
     auto_rip: bool,
+    disc_kind: DiscKind,
+    /// The drive's CD read offset in samples, once AccurateRip has revealed it.
+    cd_read_offset: Option<i32>,
+    /// Read CD tracks AccurateRip can't vouch for twice and compare.
+    cd_secure: bool,
 }
 
 impl Default for Settings {
@@ -46,6 +51,9 @@ impl Default for Settings {
             eject_when_done: true,
             typical_episode_minutes: 0.0,
             auto_rip: true,
+            disc_kind: DiscKind::Auto,
+            cd_read_offset: None,
+            cd_secure: true,
         }
     }
 }
@@ -135,6 +143,9 @@ impl CdView {
             discs: self.discs.max(self.disc),
             release_id: self.scan.release.as_ref().map(|r| r.id.clone()),
             tracks,
+            toc: self.scan.toc.clone(),
+            read_offset: None,
+            secure: true,
         })
     }
 }
@@ -256,13 +267,13 @@ impl App {
             Err(e) => return self.status = e,
         };
         let (tx, rx) = channel();
-        let drive = self.settings.drive.clone();
+        let (drive, kind) = (self.settings.drive.clone(), self.settings.disc_kind);
         self.rx = Some(rx);
         self.busy = true;
         self.scan = None;
         self.cd = None;
         self.last_result = None;
-        std::thread::spawn(move || pipeline::run_scan(tools, drive, tx));
+        std::thread::spawn(move || pipeline::run_scan(tools, drive, kind, tx));
     }
 
     fn start_rip(&mut self) {
@@ -296,10 +307,12 @@ impl App {
             Ok(t) => t,
             Err(e) => return self.status = e,
         };
-        let plan = match cd.plan() {
+        let mut plan = match cd.plan() {
             Ok(p) => p,
             Err(e) => return self.status = e,
         };
+        plan.read_offset = self.settings.cd_read_offset;
+        plan.secure = self.settings.cd_secure;
         let options = Options {
             english_only: self.settings.english_only,
             keep_stream: self.settings.keep_stream,
@@ -350,11 +363,11 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label("Artist");
-            ui.add(egui::TextEdit::singleline(&mut cd.artist).desired_width(220.0));
+            ui.add_sized([260.0, 20.0], egui::TextEdit::singleline(&mut cd.artist));
             ui.label("Album");
-            ui.add(egui::TextEdit::singleline(&mut cd.album).desired_width(260.0));
+            ui.add_sized([300.0, 20.0], egui::TextEdit::singleline(&mut cd.album));
             ui.label("Year");
-            ui.add(egui::TextEdit::singleline(&mut cd.year).desired_width(50.0));
+            ui.add_sized([50.0, 20.0], egui::TextEdit::singleline(&mut cd.year));
             ui.label("Disc");
             ui.add(egui::DragValue::new(&mut cd.disc).range(1..=20));
             ui.label("of");
@@ -372,8 +385,9 @@ impl App {
                     ui.label(format!("{:02}", t.number));
                     let secs = t.seconds().round() as u64;
                     ui.label(format!("{}:{:02}", secs / 60, secs % 60));
-                    ui.add(egui::TextEdit::singleline(&mut cd.titles[i]).desired_width(340.0));
-                    ui.add(egui::TextEdit::singleline(&mut cd.track_artists[i]).desired_width(200.0));
+                    // add_sized: inside a grid a plain text box shrinks to the column.
+                    ui.add_sized([380.0, 20.0], egui::TextEdit::singleline(&mut cd.titles[i]));
+                    ui.add_sized([220.0, 20.0], egui::TextEdit::singleline(&mut cd.track_artists[i]));
                     ui.end_row();
                 }
             });
@@ -510,6 +524,7 @@ impl App {
                 }
                 Event::Scanned(s) => scanned = Some(s),
                 Event::CdScanned(c) => cd_scanned = Some(c),
+                Event::DriveOffset(o) => self.settings.cd_read_offset = Some(o),
                 Event::Done { ok, summary } => {
                     self.status = if ok { "Done.".into() } else { "Failed - see the log.".into() };
                     self.log.push(summary.clone());
@@ -622,6 +637,19 @@ impl eframe::App for App {
                 if ui.button("⟳").on_hover_text("Refresh drive list").clicked() {
                     self.drives = tools::optical_drives();
                 }
+                ui.label("Disc");
+                let kind_name = |k: DiscKind| match k {
+                    DiscKind::Auto => "Auto-detect",
+                    DiscKind::Dvd => "DVD",
+                    DiscKind::Cd => "Audio CD",
+                };
+                egui::ComboBox::from_id_salt("disc_kind").selected_text(kind_name(self.settings.disc_kind)).show_ui(ui, |ui| {
+                    for k in [DiscKind::Auto, DiscKind::Dvd, DiscKind::Cd] {
+                        ui.selectable_value(&mut self.settings.disc_kind, k, kind_name(k));
+                    }
+                })
+                .response
+                .on_hover_text("Auto-detect reads the disc's table of contents: audio tracks mean a CD, anything else a DVD");
                 if ui.add_enabled(!self.busy, egui::Button::new("Scan disc")).clicked() {
                     self.start_scan();
                 }
@@ -657,6 +685,21 @@ impl eframe::App for App {
                 ui.checkbox(&mut self.settings.english_only, "English only - English audio and subtitles (forced subs included); other dubs and subtitle languages are dropped");
                 ui.checkbox(&mut self.settings.keep_stream, "Keep the decrypted stream after remuxing (always kept if a remux fails)");
                 ui.checkbox(&mut self.settings.eject_when_done, "Eject the disc when finished");
+                ui.checkbox(&mut self.settings.cd_secure, "CD secure mode - read tracks AccurateRip can't vouch for twice and compare");
+                ui.horizontal(|ui| {
+                    ui.label("CD drive read offset:");
+                    match self.settings.cd_read_offset {
+                        Some(o) => {
+                            ui.label(format!("{o:+} samples (detected from AccurateRip)"));
+                            if ui.small_button("Re-detect").clicked() {
+                                self.settings.cd_read_offset = None;
+                            }
+                        }
+                        None => {
+                            ui.label("not known yet - detected automatically on the next CD AccurateRip knows");
+                        }
+                    }
+                });
             });
             ui.add_space(4.0);
         });
