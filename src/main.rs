@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use discreep::disc::{self, DiscScan};
 use discreep::library;
-use discreep::pipeline::{self, Event, Options, RipItem, Target, Tools};
+use discreep::pipeline::{self, CdPlan, CdScan, CdTrackPlan, Event, Options, RipItem, Target, Tools};
 use discreep::{dvdcss, split, tools};
 use eframe::egui;
 
@@ -37,8 +37,8 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            drive: tools::optical_drives().into_iter().next().unwrap_or_else(|| "E:".into()),
-            library_root: "D:\\Media".into(),
+            drive: tools::default_drive(),
+            library_root: tools::default_library(),
             libdvdcss: String::new(),
             ffmpeg_dir: String::new(),
             english_only: true,
@@ -63,6 +63,80 @@ struct Row {
     selected: bool,
     /// 0 = work it out from the disc.
     episodes: usize,
+}
+
+/// An audio CD on screen: the names to file it under, editable before ripping.
+struct CdView {
+    scan: CdScan,
+    artist: String,
+    album: String,
+    year: String,
+    disc: u32,
+    discs: u32,
+    titles: Vec<String>,
+    track_artists: Vec<String>,
+    selected: Vec<bool>,
+}
+
+impl CdView {
+    fn new(scan: CdScan) -> Self {
+        let n = scan.toc.audio_tracks().len();
+        let r = scan.release.clone();
+        let artist = r.as_ref().map_or("Unknown Artist".into(), |r| r.artist.clone());
+        let titles = (0..n)
+            .map(|i| {
+                r.as_ref().and_then(|r| r.tracks.get(i)).map_or(format!("Track {:02}", i + 1), |t| t.title.clone())
+            })
+            .collect();
+        let track_artists = (0..n)
+            .map(|i| r.as_ref().and_then(|r| r.tracks.get(i)).map_or(artist.clone(), |t| t.artist.clone()))
+            .collect();
+        Self {
+            album: r
+                .as_ref()
+                .map_or_else(|| format!("Audio CD {}", &scan.toc.musicbrainz_id()[..8]), |r| r.album.clone()),
+            year: r.as_ref().and_then(|r| r.year.clone()).unwrap_or_default(),
+            disc: r.as_ref().map_or(1, |r| r.disc),
+            discs: r.as_ref().map_or(1, |r| r.discs),
+            artist,
+            titles,
+            track_artists,
+            selected: vec![true; n],
+            scan,
+        }
+    }
+
+    fn plan(&self) -> Result<CdPlan, String> {
+        if self.artist.trim().is_empty() || self.album.trim().is_empty() {
+            return Err("Enter the artist and album".into());
+        }
+        let tracks: Vec<CdTrackPlan> = self
+            .scan
+            .toc
+            .audio_tracks()
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| self.selected[*i])
+            .map(|(i, t)| CdTrackPlan {
+                track: t.clone(),
+                title: self.titles[i].trim().to_string(),
+                artist: self.track_artists[i].trim().to_string(),
+            })
+            .collect();
+        if tracks.is_empty() {
+            return Err("Tick at least one track".into());
+        }
+        Ok(CdPlan {
+            label: format!("{} - {}", self.artist.trim(), self.album.trim()),
+            artist: self.artist.trim().into(),
+            album: self.album.trim().into(),
+            year: Some(self.year.trim().to_string()).filter(|y| !y.is_empty()),
+            disc: self.disc,
+            discs: self.discs.max(self.disc),
+            release_id: self.scan.release.as_ref().map(|r| r.id.clone()),
+            tracks,
+        })
+    }
 }
 
 /// Which disc is in the drive, kept current by a background thread (the query can block
@@ -93,6 +167,7 @@ struct App {
     log: Vec<String>,
     last_result: Option<(bool, String)>,
     watch: Arc<Mutex<DriveWatch>>,
+    cd: Option<CdView>,
     /// The disc auto-rip last started on, so it isn't ripped twice.
     handled: Option<String>,
     auto_pending: bool,
@@ -133,6 +208,7 @@ impl App {
             log: vec![],
             last_result: None,
             watch,
+            cd: None,
             handled: None,
             auto_pending: false,
         }
@@ -165,12 +241,12 @@ impl App {
     fn tools(&self) -> Result<Tools, String> {
         let opt = |s: &str| (!s.trim().is_empty()).then(|| PathBuf::from(s.trim()));
         let css = dvdcss::find_library(opt(&self.settings.libdvdcss).as_deref())
-            .ok_or("libdvdcss-2.dll not found - set its path under Settings")?;
+            .ok_or(format!("{} not found - set its path under Settings", dvdcss::DLL_NAME))?;
         let ffdir = opt(&self.settings.ffmpeg_dir);
-        let ffmpeg = tools::locate(ffdir.as_deref(), "ffmpeg.exe")
-            .ok_or("ffmpeg.exe not found - set its folder under Settings")?;
-        let ffprobe = tools::locate(ffdir.as_deref(), "ffprobe.exe")
-            .ok_or("ffprobe.exe not found - set its folder under Settings")?;
+        let ffmpeg = tools::locate(ffdir.as_deref(), &tools::exe("ffmpeg"))
+            .ok_or("ffmpeg not found - set its folder under Settings")?;
+        let ffprobe = tools::locate(ffdir.as_deref(), &tools::exe("ffprobe"))
+            .ok_or("ffprobe not found - set its folder under Settings")?;
         Ok(Tools { libdvdcss: css, ffmpeg, ffprobe })
     }
 
@@ -184,6 +260,7 @@ impl App {
         self.rx = Some(rx);
         self.busy = true;
         self.scan = None;
+        self.cd = None;
         self.last_result = None;
         std::thread::spawn(move || pipeline::run_scan(tools, drive, tx));
     }
@@ -211,6 +288,110 @@ impl App {
         self.busy = true;
         self.last_result = None;
         std::thread::spawn(move || pipeline::run_rip(tools, drive, root, scan, items, options, tx, cancel));
+    }
+
+    fn start_cd_rip(&mut self) {
+        let Some(cd) = &self.cd else { return };
+        let tools = match self.tools() {
+            Ok(t) => t,
+            Err(e) => return self.status = e,
+        };
+        let plan = match cd.plan() {
+            Ok(p) => p,
+            Err(e) => return self.status = e,
+        };
+        let options = Options {
+            english_only: self.settings.english_only,
+            keep_stream: self.settings.keep_stream,
+            eject_when_done: self.settings.eject_when_done,
+        };
+        let (tx, rx) = channel();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        let (drive, root) = (self.settings.drive.clone(), PathBuf::from(&self.settings.library_root));
+        self.rx = Some(rx);
+        self.busy = true;
+        self.last_result = None;
+        std::thread::spawn(move || pipeline::run_cd_rip(tools, drive, root, plan, options, tx, cancel));
+    }
+
+    fn on_cd_scanned(&mut self, scan: CdScan) {
+        self.scan = None;
+        self.cd = Some(CdView::new(scan));
+        if std::mem::take(&mut self.auto_pending) {
+            if self.cd.as_ref().is_some_and(|c| c.scan.release.is_none()) {
+                self.log
+                    .push("Auto-rip paused: MusicBrainz has no names for this CD - fill them in and press Rip".into());
+                return;
+            }
+            self.start_cd_rip();
+            if !self.busy {
+                self.log.push(format!("Auto-rip could not start: {}", self.status));
+            }
+        }
+    }
+
+    fn cd_panel(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy;
+        let root = PathBuf::from(&self.settings.library_root);
+        let mut rip = false;
+        let Some(cd) = self.cd.as_mut() else { return };
+        let tracks: Vec<discreep::cd::Track> = cd.scan.toc.audio_tracks().into_iter().cloned().collect();
+        ui.horizontal(|ui| {
+            ui.strong("Audio CD");
+            ui.label(format!("· {} tracks, {:.0} min", tracks.len(), cd.scan.toc.seconds() / 60.0));
+            if cd.scan.release.is_some() {
+                ui.label("· names from MusicBrainz");
+            }
+        });
+        if let Some(note) = &cd.scan.note {
+            ui.colored_label(egui::Color32::from_rgb(200, 120, 40), note);
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Artist");
+            ui.add(egui::TextEdit::singleline(&mut cd.artist).desired_width(220.0));
+            ui.label("Album");
+            ui.add(egui::TextEdit::singleline(&mut cd.album).desired_width(260.0));
+            ui.label("Year");
+            ui.add(egui::TextEdit::singleline(&mut cd.year).desired_width(50.0));
+            ui.label("Disc");
+            ui.add(egui::DragValue::new(&mut cd.disc).range(1..=20));
+            ui.label("of");
+            ui.add(egui::DragValue::new(&mut cd.discs).range(1..=20));
+        });
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().max_height(330.0).show(ui, |ui| {
+            egui::Grid::new("cd_tracks").striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
+                for h in ["Rip", "#", "Length", "Title", "Artist"] {
+                    ui.strong(h);
+                }
+                ui.end_row();
+                for (i, t) in tracks.iter().enumerate() {
+                    ui.checkbox(&mut cd.selected[i], "");
+                    ui.label(format!("{:02}", t.number));
+                    let secs = t.seconds().round() as u64;
+                    ui.label(format!("{}:{:02}", secs / 60, secs % 60));
+                    ui.add(egui::TextEdit::singleline(&mut cd.titles[i]).desired_width(340.0));
+                    ui.add(egui::TextEdit::singleline(&mut cd.track_artists[i]).desired_width(200.0));
+                    ui.end_row();
+                }
+            });
+        });
+        ui.add_space(6.0);
+        if let Some(i) = cd.selected.iter().position(|s| *s) {
+            let p =
+                library::track_path(&root, &cd.artist, &cd.album, cd.disc, cd.discs, tracks[i].number, &cd.titles[i]);
+            ui.small(format!("→ {}  (lossless FLAC, tagged, cover as folder.jpg)", p.display()));
+        }
+        ui.add_space(6.0);
+        let ready = !busy && cd.selected.iter().any(|s| *s);
+        if ui.add_enabled(ready, egui::Button::new(egui::RichText::new("  Rip CD  ").size(18.0))).clicked() {
+            rip = true;
+        }
+        if rip {
+            self.start_cd_rip();
+        }
     }
 
     fn build_items(&self) -> Result<Vec<RipItem>, String> {
@@ -267,6 +448,7 @@ impl App {
     }
 
     fn on_scanned(&mut self, scan: DiscScan) {
+        self.cd = None;
         self.feature = disc::choose_feature(&scan.title_sets);
         self.rows =
             (0..scan.title_sets.len()).map(|i| Row { selected: Some(i) == self.feature, episodes: 0 }).collect();
@@ -318,6 +500,7 @@ impl App {
         let Some(rx) = &self.rx else { return };
         let mut finished = false;
         let mut scanned = None;
+        let mut cd_scanned = None;
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 Event::Log(l) => self.log.push(l),
@@ -326,6 +509,7 @@ impl App {
                     self.status = label;
                 }
                 Event::Scanned(s) => scanned = Some(s),
+                Event::CdScanned(c) => cd_scanned = Some(c),
                 Event::Done { ok, summary } => {
                     self.status = if ok { "Done.".into() } else { "Failed - see the log.".into() };
                     self.log.push(summary.clone());
@@ -339,10 +523,11 @@ impl App {
             self.rx = None;
             self.progress = 0.0;
         }
-        match scanned {
-            Some(s) => self.on_scanned(s),
-            None if finished => self.auto_pending = false,
-            None => {}
+        match (scanned, cd_scanned) {
+            (Some(s), _) => self.on_scanned(s),
+            (None, Some(c)) => self.on_cd_scanned(c),
+            (None, None) if finished => self.auto_pending = false,
+            _ => {}
         }
     }
 
@@ -456,7 +641,7 @@ impl eframe::App for App {
             ui.add_space(4.0);
             egui::CollapsingHeader::new("Settings").show(ui, |ui| {
                 egui::Grid::new("settings").num_columns(2).show(ui, |ui| {
-                    ui.label("libdvdcss-2.dll");
+                    ui.label(dvdcss::DLL_NAME);
                     ui.add(egui::TextEdit::singleline(&mut self.settings.libdvdcss).hint_text("auto: vendor\\ or PATH").desired_width(400.0));
                     ui.end_row();
                     ui.label("ffmpeg folder");
@@ -499,6 +684,10 @@ impl eframe::App for App {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.cd.is_some() {
+                self.cd_panel(ui);
+                return;
+            }
             let Some(scan) = self.scan.clone() else {
                 ui.centered_and_justified(|ui| ui.label(self.status.clone()));
                 return;

@@ -51,7 +51,26 @@ pub fn quiet_command(program: &Path) -> Command {
     cmd
 }
 
-/// Optical drive letters, e.g. `["E:"]`.
+/// `ffmpeg` -> `ffmpeg.exe` on Windows, unchanged elsewhere.
+pub fn exe(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Where the library goes unless the user says otherwise.
+pub fn default_library() -> String {
+    if cfg!(windows) {
+        r"D:\Media".into()
+    } else {
+        std::env::var("HOME").map_or("Media".into(), |h| format!("{h}/Media"))
+    }
+}
+
+/// The drive to use when none has been picked.
+pub fn default_drive() -> String {
+    optical_drives().into_iter().next().unwrap_or_else(|| if cfg!(windows) { "E:".into() } else { "/dev/sr0".into() })
+}
+
+/// Optical drives: letters on Windows (`["E:"]`), device nodes on Linux (`["/dev/sr0"]`).
 pub fn optical_drives() -> Vec<String> {
     #[cfg(windows)]
     {
@@ -78,12 +97,19 @@ pub fn optical_drives() -> Vec<String> {
     }
     #[cfg(not(windows))]
     {
-        Vec::new()
+        let mut found: Vec<String> = (0..10).map(|i| format!("/dev/sr{i}")).filter(|p| Path::new(p).exists()).collect();
+        if found.is_empty() && Path::new("/dev/cdrom").exists() {
+            found.push("/dev/cdrom".into());
+        }
+        found
     }
 }
 
 /// Eject the tray. Best effort: failure is reported, not fatal.
 pub fn eject(drive: &str) -> bool {
+    if !cfg!(windows) {
+        return Command::new("eject").arg(drive).status().is_ok_and(|s| s.success());
+    }
     let script = format!(
         "(New-Object -ComObject Shell.Application).Namespace(17).ParseName('{}').InvokeVerb('Eject')",
         drive.trim_end_matches(['\\', '/'])
@@ -146,7 +172,9 @@ pub fn disc_identity(drive: &str) -> Option<String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = drive;
-        None
+        // No volume label to read for an audio CD or before mounting: the table of contents
+        // identifies the disc just as well, and fails cleanly with the tray empty.
+        let toc = crate::cd::CdDrive::open(drive).and_then(|d| d.read_toc()).ok()?;
+        Some(format!("{}/{}", toc.tracks.len(), toc.leadout))
     }
 }

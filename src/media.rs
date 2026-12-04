@@ -322,6 +322,23 @@ pub fn cut_args(source: &Path, dest: &Path, start: f64, end: Option<f64>, chapte
     a
 }
 
+/// ffmpeg reading raw CD audio (16-bit little-endian stereo, 44.1 kHz) on stdin and writing
+/// FLAC with the given Vorbis comment tags.
+pub fn flac_args(dest: &Path, tags: &[(&str, String)]) -> Vec<String> {
+    let mut a: Vec<String> =
+        ["-hide_banner", "-nostdin", "-v", "error", "-f", "s16le", "-ar", "44100", "-ac", "2", "-i", "pipe:0"]
+            .map(String::from)
+            .to_vec();
+    a.extend(["-c:a", "flac", "-compression_level", "8"].map(String::from));
+    for (k, v) in tags {
+        if !v.is_empty() {
+            a.extend(["-metadata".into(), format!("{k}={v}")]);
+        }
+    }
+    a.extend(["-y".into(), dest.display().to_string()]);
+    a
+}
+
 /// The title's chapter marks that fall inside `[start, end)`, shifted to start at zero.
 /// Always begins with a chapter at 0 so the episode's opening is navigable.
 pub fn chapters_within(chapters: &[f64], start: f64, end: f64) -> Vec<f64> {
@@ -397,6 +414,14 @@ mod tests {
         );
         let args = cut_args(Path::new("a.mkv"), Path::new("b.mkv"), 10.0, Some(20.0), Some(Path::new("c.txt")));
         assert!(args.windows(2).any(|w| w == ["-map_chapters", "1"]));
+    }
+
+    #[test]
+    fn flac_args_read_cd_audio_from_stdin_and_skip_empty_tags() {
+        let args = flac_args(Path::new("t.flac"), &[("title", "Help!".into()), ("date", String::new())]);
+        assert!(args.windows(2).any(|w| w == ["-f", "s16le"]));
+        assert!(args.windows(2).any(|w| w == ["-metadata", "title=Help!"]));
+        assert!(!args.iter().any(|a| a.starts_with("date=")));
     }
 
     #[test]

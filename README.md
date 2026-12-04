@@ -1,18 +1,22 @@
 # DISCReep
 
-Rip DVDs you own into a Jellyfin-shaped library, losslessly, from a small desktop app.
+Rip DVDs and audio CDs you own into a Jellyfin-shaped library, losslessly, from a small
+desktop app. Runs on Windows and Linux.
 The GUI is egui and the backend is Rust.
 
 ```
 Movies/The Matrix (1999)/The Matrix (1999).mkv
 Shows/Life on Mars/Season 02/Life on Mars S02E07.mkv
+Music/The Beatles/1/05 - Can't Buy Me Love.flac
 ```
 
 Nothing is re-encoded. The app decrypts the disc's VOBs and concatenates them into the
 original MPEG program stream. `ffmpeg -c copy` then wraps that stream in MKV, with chapters
 and track languages taken from the disc's IFO files.
 
-## Setup (Windows)
+## Setup
+
+### Windows
 
 1. Install Rust: `winget install Rustlang.Rustup`.
 2. Create a `vendor/` folder next to `Cargo.toml` (or next to the built `.exe`) and put these
@@ -23,6 +27,16 @@ and track languages taken from the disc's IFO files.
 
    You can also set any of these paths in the app's **Settings** panel.
 3. Run `cargo run --release`.
+
+### Linux (written for, not yet tested on hardware)
+
+```
+sudo apt install ffmpeg libdvdcss2 eject build-essential   # Debian/Ubuntu; libdvdcss2 via libdvd-pkg
+cargo run --release
+```
+
+The drive is `/dev/sr0`, and the library defaults to `~/Media`. Your user needs read access
+to the drive, which usually means being in the `cdrom` or `optical` group.
 
 ## Using it
 
@@ -46,6 +60,22 @@ disc is, rips it, files it, checks it and ejects it, then waits for the next one
   Little Britain S1 disc 1 had 74 minutes of extra sketches run on after its episodes.
 - **Logs.** Every rip writes a log to `<library>/.discreep-logs/`, including bad
   sectors, dropped tracks, where each episode was cut, and each check result.
+
+### Audio CDs
+
+Insert a CD. The app reads its track layout and looks it up on MusicBrainz, sending only
+the disc ID and track offsets. It fills in the artist, album, year and every track title,
+and all of them can be edited. **Rip CD** then writes:
+
+- **Files:** one **FLAC** per track, which is lossless and bit-for-bit the disc's audio.
+- **Tags:** title, artist, album artist, album, year, track and disc numbers, and the
+  MusicBrainz album ID, which Jellyfin uses to match.
+- **Cover:** `folder.jpg` from the Cover Art Archive.
+
+A read error is retried, first in chunks and then sector by sector. Only sectors that never
+read are silenced, and the log counts them. Every track is checked against its length on
+the disc. With Auto-rip on, a CD that MusicBrainz knows is ripped without any clicks. An
+unknown one waits for you to type the names.
 
 ### By hand
 
@@ -73,6 +103,8 @@ English subtitles, including forced ones.
 | Find episode boundaries | `split.rs` |
 | Name files and verify running time | `library.rs` |
 | Worker-thread workflow | `pipeline.rs` |
+| Audio CD: table of contents, raw reads, disc ID (Windows + Linux) | `cd.rs` |
+| CD names and cover art | `musicbrainz.rs` |
 | GUI | `main.rs` |
 
 ## Lessons baked in from real discs

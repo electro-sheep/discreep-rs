@@ -6,12 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 
+use crate::cd;
 use crate::disc::{self, DiscScan, TitleSet};
 use crate::dvdcss::DvdCss;
 use crate::library::{self, Integrity};
 use crate::media;
+use crate::musicbrainz::{self, Release};
 use crate::split;
 
 #[derive(Debug, Clone)]
@@ -60,7 +62,36 @@ pub enum Event {
     Log(String),
     Progress { fraction: f32, label: String },
     Scanned(DiscScan),
+    CdScanned(CdScan),
     Done { ok: bool, summary: String },
+}
+
+/// An audio CD: its tracks, and what MusicBrainz knows about it.
+#[derive(Debug, Clone)]
+pub struct CdScan {
+    pub toc: cd::Toc,
+    pub release: Option<Release>,
+    /// Why there are no names, if there aren't.
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CdTrackPlan {
+    pub track: cd::Track,
+    pub title: String,
+    pub artist: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CdPlan {
+    pub label: String,
+    pub artist: String,
+    pub album: String,
+    pub year: Option<String>,
+    pub disc: u32,
+    pub discs: u32,
+    pub release_id: Option<String>,
+    pub tracks: Vec<CdTrackPlan>,
 }
 
 struct Ctx<'a> {
@@ -89,6 +120,32 @@ impl Ctx<'_> {
 pub fn run_scan(tools: Tools, drive: String, tx: Sender<Event>) {
     let ctx = Ctx { tx: &tx, cancel: &AtomicBool::new(false), log_file: None };
     ctx.progress(0.0, format!("Scanning {drive}..."));
+    // An audio CD has no filesystem to scan - recognise it by its table of contents.
+    if let Ok(toc) = cd::CdDrive::open(&drive).and_then(|d| d.read_toc())
+        && toc.is_audio_cd()
+    {
+        ctx.log(format!("{drive}: audio CD, {} tracks, {:.1} min", toc.audio_tracks().len(), toc.seconds() / 60.0));
+        ctx.progress(0.5, "Looking the disc up on MusicBrainz...");
+        let (release, note) = match musicbrainz::lookup(&toc) {
+            Ok(Some(r)) => {
+                ctx.log(format!(
+                    "  MusicBrainz: {} - {} ({})",
+                    r.artist,
+                    r.album,
+                    r.year.as_deref().unwrap_or("no year")
+                ));
+                (Some(r), None)
+            }
+            Ok(None) => (None, Some("Not in MusicBrainz - enter the names by hand.".to_string())),
+            Err(e) => (None, Some(format!("{e:#} - enter the names by hand."))),
+        };
+        if let Some(n) = &note {
+            ctx.log(format!("  {n}"));
+        }
+        let _ = tx.send(Event::CdScanned(CdScan { toc, release, note }));
+        let _ = tx.send(Event::Done { ok: true, summary: "Scan complete".into() });
+        return;
+    }
     let result = DvdCss::open(&tools.libdvdcss, &drive).and_then(|mut css| disc::scan(&mut css, &mut |m| ctx.log(m)));
     match result {
         Ok(scan) => {
@@ -118,12 +175,7 @@ pub fn run_rip(
     tx: Sender<Event>,
     cancel: Arc<AtomicBool>,
 ) {
-    let logs = library_root.join(".discreep-logs");
-    let log_file = std::fs::create_dir_all(&logs).ok().map(|_| {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        logs.join(format!("{}_{stamp}.log", library::sanitise(&scan.label)))
-    });
-    let ctx = Ctx { tx: &tx, cancel: &cancel, log_file };
+    let ctx = Ctx { tx: &tx, cancel: &cancel, log_file: log_path(&library_root, &scan.label) };
     ctx.log(format!("=== {} on {drive} ===", scan.label));
     for item in &items {
         ctx.log(format!("  plan: title set {} -> {:?}", item.title_set + 1, item.target));
@@ -434,4 +486,148 @@ fn split_episodes(
 
 fn langs(v: &[(usize, Option<String>)]) -> String {
     v.iter().map(|(_, l)| l.clone().unwrap_or_else(|| "?".into())).collect::<Vec<_>>().join(", ")
+}
+
+fn log_path(root: &Path, label: &str) -> Option<PathBuf> {
+    let logs = root.join(".discreep-logs");
+    std::fs::create_dir_all(&logs).ok().map(|_| {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        logs.join(format!("{}_{stamp}.log", library::sanitise(label)))
+    })
+}
+
+/// Rip an audio CD to FLAC, one file per track, tagged and checked.
+pub fn run_cd_rip(
+    tools: Tools,
+    drive: String,
+    library_root: PathBuf,
+    plan: CdPlan,
+    options: Options,
+    tx: Sender<Event>,
+    cancel: Arc<AtomicBool>,
+) {
+    let ctx = Ctx { tx: &tx, cancel: &cancel, log_file: log_path(&library_root, &plan.label) };
+    ctx.log(format!("=== {} on {drive}: {} - {} ===", plan.label, plan.artist, plan.album));
+    let (ok, summary) = match rip_cd(&ctx, &tools, &drive, &library_root, &plan) {
+        Ok(lines) => (true, lines.join("\n")),
+        Err(e) => (false, format!("Rip failed: {e:#}")),
+    };
+    if options.eject_when_done && ok {
+        crate::tools::eject(&drive);
+    }
+    ctx.log(format!("=== {} ===\n{summary}", if ok { "finished" } else { "FAILED" }));
+    let _ = tx.send(Event::Done { ok, summary });
+}
+
+fn rip_cd(ctx: &Ctx, tools: &Tools, drive: &str, root: &Path, plan: &CdPlan) -> Result<Vec<String>> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+
+    let device = cd::CdDrive::open(drive)?;
+    let dir = library::album_dir(root, &plan.artist, &plan.album);
+    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let cover = dir.join("folder.jpg");
+    if let Some(id) = plan.release_id.as_deref().filter(|_| !cover.exists()) {
+        match musicbrainz::cover_art(id) {
+            Some(bytes) => {
+                std::fs::write(&cover, bytes)?;
+                ctx.log("  cover art saved as folder.jpg");
+            }
+            None => ctx.log("  no cover art available"),
+        }
+    }
+
+    let total: u64 = plan.tracks.iter().map(|t| t.track.sectors as u64).sum();
+    let last = plan.tracks.iter().map(|t| t.track.number).max().unwrap_or(1);
+    let mut done = 0u64;
+    let mut lines = Vec::new();
+    let mut buf = vec![0u8; cd::READ_CHUNK as usize * cd::RAW_SECTOR];
+    for (i, t) in plan.tracks.iter().enumerate() {
+        let n = t.track.number;
+        let dest = library::track_path(root, &plan.artist, &plan.album, plan.disc, plan.discs, n, &t.title);
+        let tags = [
+            ("title", t.title.clone()),
+            ("artist", t.artist.clone()),
+            ("album", plan.album.clone()),
+            ("album_artist", plan.artist.clone()),
+            ("date", plan.year.clone().unwrap_or_default()),
+            ("track", format!("{n}/{last}")),
+            ("disc", format!("{}/{}", plan.disc, plan.discs)),
+            ("MUSICBRAINZ_ALBUMID", plan.release_id.clone().unwrap_or_default()),
+        ];
+        let mut child = crate::tools::quiet_command(&tools.ffmpeg)
+            .args(media::flac_args(&dest, &tags))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("could not run ffmpeg")?;
+        let mut stdin = child.stdin.take().expect("piped");
+        let started = std::time::Instant::now();
+        let mut bad = 0u64;
+        let mut lba = t.track.start;
+        let end = t.track.start + t.track.sectors;
+        let mut write_failed = false;
+        while lba < end {
+            if ctx.cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&dest);
+                return Err(anyhow!("cancelled"));
+            }
+            let count = cd::READ_CHUNK.min(end - lba);
+            let bytes = count as usize * cd::RAW_SECTOR;
+            read_audio_with_retry(&device, lba, count, &mut buf[..bytes], &mut bad);
+            if stdin.write_all(&buf[..bytes]).is_err() {
+                write_failed = true;
+                break;
+            }
+            lba += count;
+            done += count as u64;
+            let speed = (lba - t.track.start) as f64 / 75.0 / started.elapsed().as_secs_f64().max(0.01);
+            ctx.progress(
+                done as f32 / total.max(1) as f32,
+                format!("Track {}/{}: {} - {speed:.1}x", i + 1, plan.tracks.len(), t.title),
+            );
+        }
+        drop(stdin);
+        let mut errors = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_string(&mut errors);
+        }
+        let status = child.wait()?;
+        if write_failed || !status.success() {
+            bail!("ffmpeg failed on track {n}: {}", errors.lines().last().unwrap_or("no message"));
+        }
+
+        let (_, duration) = media::probe(&tools.ffprobe, &dest)?;
+        let (integrity, verdict) = library::verify(t.track.seconds(), duration);
+        let damaged = if bad > 0 { format!(", {bad} unreadable sector(s) silenced") } else { String::new() };
+        let line = format!("{n:02} {}: {verdict}{damaged}", t.title);
+        ctx.log(format!("  {line}"));
+        if integrity == Integrity::Truncated {
+            bail!("{line}");
+        }
+        lines.push(line);
+    }
+    lines.push(format!("{} tracks -> {}", plan.tracks.len(), dir.display()));
+    Ok(lines)
+}
+
+/// A scratched sector usually reads on a second or third try. If a whole chunk keeps
+/// failing, retry sector by sector and silence only the ones that never read.
+fn read_audio_with_retry(device: &cd::CdDrive, lba: u32, count: u32, buf: &mut [u8], bad: &mut u64) {
+    for _ in 0..3 {
+        if device.read_audio(lba, count, buf).is_ok() {
+            return;
+        }
+    }
+    for k in 0..count {
+        let sector = &mut buf[k as usize * cd::RAW_SECTOR..(k as usize + 1) * cd::RAW_SECTOR];
+        if !(0..5).any(|_| device.read_audio(lba + k, 1, sector).is_ok()) {
+            sector.fill(0);
+            *bad += 1;
+        }
+    }
 }

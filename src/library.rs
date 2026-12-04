@@ -168,6 +168,17 @@ pub fn extra_path(root: &Path, show: &str, season: u32, n: u32) -> PathBuf {
     root.join("Shows").join(&safe).join("extras").join(format!("{stem}.mkv"))
 }
 
+/// `Music/Artist/Album` - the layout Jellyfin expects for music.
+pub fn album_dir(root: &Path, artist: &str, album: &str) -> PathBuf {
+    root.join("Music").join(sanitise(artist)).join(sanitise(album))
+}
+
+/// `01 - Title.flac`, or `2-01 - Title.flac` on disc 2 of a set.
+pub fn track_path(root: &Path, artist: &str, album: &str, disc: u32, discs: u32, n: u32, title: &str) -> PathBuf {
+    let prefix = if discs > 1 { format!("{disc}-{n:02}") } else { format!("{n:02}") };
+    album_dir(root, artist, album).join(format!("{prefix} - {}.flac", sanitise(title)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Integrity {
     Complete,
@@ -271,6 +282,19 @@ mod tests {
         assert_eq!(
             episode_path(root, "Life on Mars", 2, 7),
             Path::new("D:/Media/Shows/Life on Mars/Season 02/Life on Mars S02E07.mkv")
+        );
+    }
+
+    #[test]
+    fn builds_music_paths() {
+        let root = Path::new("D:/Media");
+        assert_eq!(
+            track_path(root, "The Beatles", "1", 1, 1, 5, "Can't Buy Me Love"),
+            Path::new("D:/Media/Music/The Beatles/1/05 - Can't Buy Me Love.flac")
+        );
+        assert_eq!(
+            track_path(root, "AC/DC", "Live: 1992", 2, 2, 1, "Thunderstruck"),
+            Path::new("D:/Media/Music/ACDC/Live 1992/2-01 - Thunderstruck.flac")
         );
     }
 

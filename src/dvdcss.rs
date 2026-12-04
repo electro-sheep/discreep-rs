@@ -16,7 +16,10 @@ pub const NOFLAGS: c_int = 0;
 pub const READ_DECRYPT: c_int = 1;
 pub const SEEK_KEY: c_int = 1 << 1;
 
+#[cfg(windows)]
 pub const DLL_NAME: &str = "libdvdcss-2.dll";
+#[cfg(not(windows))]
+pub const DLL_NAME: &str = "libdvdcss.so.2";
 
 type OpenFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type CloseFn = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -117,6 +120,20 @@ impl Drop for DvdCss {
 
 /// Find the DLL: an explicit setting, then `vendor/` beside the executable or the working
 /// directory, then PATH.
+/// On Linux, also the system library folders a distribution package (`libdvdcss2`) uses.
 pub fn find_library(configured: Option<&Path>) -> Option<PathBuf> {
-    crate::tools::locate(configured, DLL_NAME)
+    crate::tools::locate(configured, DLL_NAME).or_else(system_library)
+}
+
+#[cfg(unix)]
+fn system_library() -> Option<PathBuf> {
+    ["/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib", "/usr/local/lib"]
+        .iter()
+        .map(|d| Path::new(d).join(DLL_NAME))
+        .find(|p| p.is_file())
+}
+
+#[cfg(not(unix))]
+fn system_library() -> Option<PathBuf> {
+    None
 }
