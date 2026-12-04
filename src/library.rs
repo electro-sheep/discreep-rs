@@ -86,6 +86,42 @@ pub fn clean_label(label: &str) -> String {
     parse_label(label).name
 }
 
+/// A show already in the library whose name is `name` give or take a typo - disc labels are
+/// typed by hand at the factory (`LITTLE_BRITIAN_DISC_2`). Exact matches ignore case; a
+/// near miss is accepted within one edit per six letters.
+pub fn match_show(root: &Path, name: &str) -> Option<String> {
+    let want = name.trim().to_lowercase();
+    if want.chars().count() < 4 {
+        return None;
+    }
+    let shows: Vec<String> = std::fs::read_dir(root.join("Shows"))
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let limit = want.chars().count() / 6;
+    shows
+        .into_iter()
+        .map(|s| (edit_distance(&want, &s.to_lowercase()), s))
+        .filter(|(d, _)| *d <= limit)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, s)| s)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur.push((prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
 /// The episode number after the highest one already filed for this show and season, so
 /// disc 2 of a season carries on where disc 1 stopped without anyone typing it.
 pub fn next_episode(root: &Path, show: &str, season: u32) -> u32 {
@@ -198,6 +234,19 @@ mod tests {
         let p = parse_label("THE_MIGHTY_BOOSH_SERIES_3_DISC2");
         assert_eq!((p.name.as_str(), p.season, p.disc), ("The Mighty Boosh", Some(3), Some(2)));
         assert_eq!(parse_label("SHERLOCK_SEASON1").season, Some(1));
+    }
+
+    #[test]
+    fn misspelt_label_finds_the_show_already_filed() {
+        let root = std::env::temp_dir().join(format!("discreep-show-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Shows").join("Little Britain")).unwrap();
+        std::fs::create_dir_all(root.join("Shows").join("Sherlock")).unwrap();
+        assert_eq!(match_show(&root, "Little Britian").as_deref(), Some("Little Britain"));
+        assert_eq!(match_show(&root, "little britain").as_deref(), Some("Little Britain"));
+        assert_eq!(match_show(&root, "Sherlock").as_deref(), Some("Sherlock"));
+        assert_eq!(match_show(&root, "Great Britain"), None);
+        assert_eq!(match_show(&root, "Shrek"), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

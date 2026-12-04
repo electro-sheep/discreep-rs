@@ -16,7 +16,7 @@ use anyhow::{Result, bail};
 use regex::Regex;
 
 use crate::dvdcss::{DvdCss, NOFLAGS, READ_DECRYPT, SECTOR_SIZE, SEEK_KEY};
-use crate::ifo::{TitleSetInfo, parse_vts_ifo};
+use crate::ifo::{Pgc, TitleSetInfo, parse_vts_ifo};
 use crate::iso9660::{DirEntry, list_video_ts};
 
 #[derive(Debug, Clone)]
@@ -36,10 +36,55 @@ impl TitleSet {
     pub fn size_bytes(&self) -> u64 {
         self.vobs.iter().map(|v| v.size).sum()
     }
+    /// When the title set plays several program chains back to back (episodes stored
+    /// separately with no "play all"), those chains in order. Detected from the data: DVD
+    /// video tops out at 10.08 Mbit/s, so more data than the longest chain could hold means
+    /// the VOBs carry more than that chain. Little Britain S1 disc 2: 3.9 GB under a 28-min
+    /// chain - 18 Mbit/s - was four 28-min episodes.
+    pub fn separate_chains(&self) -> Option<Vec<&Pgc>> {
+        let main = self.info.duration();
+        if main <= 0.0 {
+            return None;
+        }
+        let rate = self.size_bytes() as f64 * 8.0 / main / 1e6;
+        let parts: Vec<&Pgc> = self.info.chains.iter().filter(|c| c.duration >= 60.0).collect();
+        (rate > MAX_DVD_MBPS && parts.len() >= 2).then_some(parts)
+    }
+
+    /// Running time of everything the title set's VOBs hold.
     pub fn duration(&self) -> f64 {
-        self.info.duration()
+        match self.separate_chains() {
+            Some(parts) => parts.iter().map(|c| c.duration).sum(),
+            None => self.info.duration(),
+        }
+    }
+
+    /// Chapter starts across the whole title set, chains laid end to end.
+    pub fn chapters(&self) -> Vec<f64> {
+        let Some(parts) = self.separate_chains() else { return self.info.chapters() };
+        let mut out = Vec::new();
+        let mut offset = 0.0;
+        for c in parts {
+            if c.chapters.is_empty() {
+                out.push(offset);
+            }
+            out.extend(c.chapters.iter().map(|t| t + offset));
+            offset += c.duration;
+        }
+        out
+    }
+
+    /// Episode lengths in order if the disc spells them out (separate chains, or per-episode
+    /// chains beside a "play all"); empty otherwise.
+    pub fn episode_lengths(&self) -> Vec<f64> {
+        match self.separate_chains() {
+            Some(parts) => parts.iter().map(|c| c.duration).collect(),
+            None => self.info.episode_lengths(),
+        }
     }
 }
+
+const MAX_DVD_MBPS: f64 = 10.5;
 
 #[derive(Debug, Clone)]
 pub struct DiscScan {
@@ -202,7 +247,6 @@ pub fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ifo::Pgc;
 
     fn entry(name: &str, size: u64) -> DirEntry {
         DirEntry { name: name.into(), lba: 0, size, is_dir: false }
@@ -251,5 +295,24 @@ mod tests {
         // The Avengers disc: VTS_18 claimed 157 min in 0.24 GB; the real film was 137 min.
         let sets = vec![set(18, 157.0, true, 240_000_000), set(7, 137.0, true, 6_080_000_000)];
         assert_eq!(choose_feature(&sets), Some(1));
+    }
+
+    #[test]
+    fn episodes_stored_as_separate_chains_count_in_full() {
+        // Little Britain S1 disc 2: VTS_02 = four 28-min chains, 3.9 GB, no "play all";
+        // VTS_04 = a 36-min extra. The episodes must win and read as 113 min.
+        let chain = |m: f64| Pgc { duration: m * 60.0, chapters: vec![0.0, 300.0], ..Default::default() };
+        let mut eps = set(2, 0.0, true, 3_900_000_000);
+        eps.info.chains = vec![chain(28.5), chain(28.0), chain(28.4), chain(28.4)];
+        let extra = set(4, 36.3, true, 2_300_000_000);
+        assert!((eps.duration() / 60.0 - 113.3).abs() < 0.1);
+        assert_eq!(eps.episode_lengths().len(), 4);
+        assert_eq!(eps.chapters()[2], 28.5 * 60.0);
+        assert_eq!(choose_feature(&[extra.clone(), eps]), Some(1));
+        // An ordinary film's alternate chains (same cells, sane bitrate) are not summed.
+        let mut film = set(1, 120.0, true, 5_000_000_000);
+        film.info.chains.push(Pgc { duration: 118.0 * 60.0, ..Default::default() });
+        assert_eq!(film.duration(), 120.0 * 60.0);
+        assert!(extra.episode_lengths().is_empty());
     }
 }

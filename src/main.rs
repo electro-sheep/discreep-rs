@@ -276,6 +276,13 @@ impl App {
         self.movie_year.clear();
         self.season = label.season.unwrap_or(1);
         let root = PathBuf::from(&self.settings.library_root);
+        if let Some(existing) = library::match_show(&root, &self.show) {
+            if existing != self.show {
+                self.log
+                    .push(format!("Label reads \"{}\" - matched to \"{existing}\" already in the library", self.show));
+            }
+            self.show = existing;
+        }
         self.first_episode = library::next_episode(&root, &self.show, self.season);
 
         // Film unless the disc says otherwise:
@@ -291,7 +298,7 @@ impl App {
                 for (row, t) in self.rows.iter_mut().zip(&scan.title_sets) {
                     row.selected = similar(t.duration()) && disc::is_plausible(t);
                 }
-            } else if scan.title_sets[f].info.episode_lengths().len() >= 2 || label.season.is_some() {
+            } else if scan.title_sets[f].episode_lengths().len() >= 2 || label.season.is_some() {
                 self.mode = Mode::Tv;
             } else if label.disc.is_some() {
                 self.mode = Mode::Auto;
@@ -383,7 +390,7 @@ impl App {
                     };
                     ui.label(langs(t.info.audio_languages()));
                     ui.label(langs(t.info.subtitle_languages()));
-                    ui.label(t.info.chapters().len().to_string());
+                    ui.label(t.chapters().len().to_string());
                     if self.mode == Mode::Tv {
                         let row = &mut self.rows[i];
                         ui.add_enabled(

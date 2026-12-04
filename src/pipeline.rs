@@ -173,7 +173,15 @@ fn rip_all(
                 if bad > 0 { format!(", {bad} bad sectors") } else { String::new() }
             );
             ctx.progress(done as f32 / total.max(1) as f32, label);
-        })?;
+        });
+        // A partial stream is useless (it can't be resumed) - don't leave it in staging.
+        let extracted = match extracted {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = std::fs::remove_file(&stream);
+                return Err(e);
+            }
+        };
         if extracted.bad_sectors > 0 {
             let pct = extracted.bad_sectors as f64 / extracted.sectors.max(1) as f64 * 100.0;
             ctx.log(format!(
@@ -288,7 +296,7 @@ fn remux_and_verify(
         langs(&sel.subtitles)
     ));
 
-    let chapters = ts.info.chapters();
+    let chapters = ts.chapters();
     let chapters_file = (!chapters.is_empty())
         .then(|| {
             let p = stream.with_extension("chapters.txt");
@@ -334,7 +342,7 @@ fn plan_parts(
 ) -> Result<Vec<split::Part>> {
     let (_, total) = media::probe(&tools.ffprobe, combined)?;
     let total = total.unwrap_or(ts.duration());
-    let chapters = ts.info.chapters();
+    let chapters = ts.chapters();
     let blacks = blacks.to_vec();
     Ok(if count >= 2 {
         let cuts = split::find_boundaries(total, count, &chapters, &blacks);
@@ -343,7 +351,7 @@ fn plan_parts(
         bounds.push(total);
         bounds.windows(2).map(|w| split::Part { start: w[0], end: w[1], episode: true }).collect()
     } else {
-        let lengths = ts.info.episode_lengths();
+        let lengths = ts.episode_lengths();
         let cuts = if lengths.is_empty() {
             ctx.log("  episode count not given - finding breaks from long black gaps");
             split::detect_breaks(total, &blacks)
@@ -371,7 +379,7 @@ fn split_episodes(
     parts: &[split::Part],
     step: &str,
 ) -> Result<(Vec<String>, u32)> {
-    let chapters = ts.info.chapters();
+    let chapters = ts.chapters();
     let episodes = parts.iter().filter(|p| p.episode).count();
     ctx.log(format!(
         "  {episodes} episode(s), {} extra(s); parts: {}",
