@@ -106,9 +106,19 @@ impl AudioAttr {
 #[derive(Debug, Clone, Default)]
 pub struct Pgc {
     pub duration: f64,
+    /// Each cell's first and last sector (within the title set's VOBs) and running time.
+    /// Chains can share cells, so these tell what is really distinct on the disc.
+    pub cells: Vec<Cell>,
     pub chapters: Vec<f64>,
     pub audio_present: Vec<usize>,
     pub subp_present: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Cell {
+    pub first_sector: u32,
+    pub last_sector: u32,
+    pub duration: f64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -137,12 +147,15 @@ fn parse_pgc(data: &[u8], offset: usize) -> Option<Pgc> {
     let cell_off = u16be(pgc, PGC_CELL_PLAYBACK);
 
     let mut cumulative = vec![0.0];
+    let mut cell_list = Vec::new();
     if cell_off != 0 {
         for i in 0..cells {
             let start = cell_off + i * CELL_SIZE;
             let Some(block) = pgc.get(start..start + CELL_SIZE) else { break };
             let last = *cumulative.last().unwrap();
-            cumulative.push(last + parse_bcd_time(&block[4..8]));
+            let time = parse_bcd_time(&block[4..8]);
+            cumulative.push(last + time);
+            cell_list.push(Cell { first_sector: u32be(block, 8), last_sector: u32be(block, 20), duration: time });
         }
     }
     let mut chapters = Vec::new();
@@ -156,7 +169,7 @@ fn parse_pgc(data: &[u8], offset: usize) -> Option<Pgc> {
     }
     let audio_present = (0..8).filter(|i| u16be(pgc, PGC_AUDIO_CONTROL + i * 2) & 0x8000 != 0).collect();
     let subp_present = (0..32).filter(|i| u32be(pgc, PGC_SUBP_CONTROL + i * 4) & 0x8000_0000 != 0).collect();
-    Some(Pgc { duration, chapters, audio_present, subp_present })
+    Some(Pgc { duration, cells: cell_list, chapters, audio_present, subp_present })
 }
 
 pub fn parse_vts_ifo(data: &[u8]) -> Option<TitleSetInfo> {

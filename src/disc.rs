@@ -47,7 +47,7 @@ impl TitleSet {
             return None;
         }
         let rate = self.size_bytes() as f64 * 8.0 / main / 1e6;
-        let parts: Vec<&Pgc> = self.info.chains.iter().filter(|c| c.duration >= 60.0).collect();
+        let parts = distinct_chains(&self.info.chains);
         (rate > MAX_DVD_MBPS && parts.len() >= 2).then_some(parts)
     }
 
@@ -85,6 +85,34 @@ impl TitleSet {
 }
 
 const MAX_DVD_MBPS: f64 = 10.5;
+
+/// The chains (a minute or longer) that hold video of their own, in disc order. Discs
+/// reuse their video: Little Britain series 2 lists six episodes, then twelve character
+/// compilations cut from those same episodes, then the six episodes again. Longest first,
+/// a chain is kept only if none of its cells belongs to a chain already kept.
+fn distinct_chains(chains: &[Pgc]) -> Vec<&Pgc> {
+    let mut by_length: Vec<&Pgc> = chains.iter().filter(|c| c.duration >= 60.0).collect();
+    by_length.sort_by(|a, b| b.duration.total_cmp(&a.duration));
+    let mut seen = std::collections::HashSet::new();
+    let mut kept: Vec<&Pgc> = Vec::new();
+    for c in by_length {
+        // No cell table (hand-built test data): nothing to compare, keep it.
+        if c.cells.iter().all(|cell| !seen.contains(&cell.first_sector)) {
+            seen.extend(c.cells.iter().map(|cell| cell.first_sector));
+            kept.push(c);
+        }
+    }
+    // Disc order, which is the order the decrypted stream holds them in.
+    let first = |c: &Pgc| c.cells.iter().map(|cell| cell.first_sector).min().unwrap_or(u32::MAX);
+    if kept.iter().all(|c| !c.cells.is_empty()) {
+        kept.sort_by_key(|c| first(c));
+    } else {
+        // Without cell tables keep the IFO's own order.
+        let pos = |c: &Pgc| chains.iter().position(|x| std::ptr::eq(x, c)).unwrap_or(usize::MAX);
+        kept.sort_by_key(|c| pos(c));
+    }
+    kept
+}
 
 #[derive(Debug, Clone)]
 pub struct DiscScan {
@@ -316,5 +344,28 @@ mod tests {
         film.info.chains.push(Pgc { duration: 118.0 * 60.0, ..Default::default() });
         assert_eq!(film.duration(), 120.0 * 60.0);
         assert!(extra.episode_lengths().is_empty());
+    }
+
+    #[test]
+    fn chains_that_reuse_episode_video_are_counted_once() {
+        // Little Britain S2 disc 1: six episodes, character compilations cut from them,
+        // then the six episodes again - 454 min of chains, 167 min of video.
+        use crate::ifo::Cell;
+        let chain = |minutes: f64, sectors: &[u32]| Pgc {
+            duration: minutes * 60.0,
+            cells: sectors.iter().map(|&s| Cell { first_sector: s, last_sector: s + 99, duration: 0.0 }).collect(),
+            ..Default::default()
+        };
+        let episodes = [(28.4, [0, 100]), (28.3, [200, 300]), (28.2, [900, 400]), (27.8, [500, 600])];
+        let mut ts = set(1, 0.0, true, 7_600_000_000);
+        ts.info.chains = episodes.iter().map(|(m, c)| chain(*m, c)).collect();
+        ts.info.chains.push(chain(10.5, &[1000, 100, 300, 1100])); // a compilation: own intro, reused sketches
+        ts.info.chains.extend(episodes.iter().map(|(m, c)| chain(*m, c))); // the duplicate set
+        assert!((ts.duration() / 60.0 - 112.7).abs() < 0.01, "{}", ts.duration() / 60.0);
+        // Disc order: the third episode's first cell (900) is a late intro, but it starts at 400.
+        assert_eq!(
+            ts.episode_lengths().iter().map(|d| (d / 60.0 * 10.0).round()).collect::<Vec<_>>(),
+            vec![284.0, 283.0, 282.0, 278.0]
+        );
     }
 }

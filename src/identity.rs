@@ -31,12 +31,13 @@ pub struct DiscIdentity {
 }
 
 impl DiscIdentity {
-    /// The first of the disc's names that isn't a placeholder, cleaned up.
+    /// The first of the disc's names that isn't a placeholder, as written on the disc -
+    /// still carrying any series and disc numbers, for `library::parse_label`.
     pub fn best_name(&self) -> Option<String> {
         [&self.iso_label, &self.udf_logical_volume, &self.udf_volume, &self.iso_volume_set]
             .into_iter()
-            .map(|n| crate::library::clean_label(n))
-            .find(|n| !crate::library::is_generic_name(n))
+            .find(|n| !crate::library::is_generic_name(&crate::library::clean_label(n)))
+            .cloned()
     }
 
     /// One line per non-empty field, for the log.
@@ -191,7 +192,9 @@ mod tests {
             udf_logical_volume: "EVOLUTION_UK".into(),
             ..Default::default()
         };
-        assert_eq!(id.best_name().as_deref(), Some("Evolution"));
+        assert_eq!(id.best_name().as_deref(), Some("EVOLUTION_UK"));
+        let series = DiscIdentity { iso_label: "LITTLE_BRITAIN_SERIES_2_DISC_1".into(), ..Default::default() };
+        assert_eq!(series.best_name().as_deref(), Some("LITTLE_BRITAIN_SERIES_2_DISC_1"));
         let none = DiscIdentity { iso_label: "DVD_VIDEO".into(), udf_volume: "DVDVOLUME".into(), ..Default::default() };
         assert_eq!(none.best_name(), None);
     }

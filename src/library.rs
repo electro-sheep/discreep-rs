@@ -192,6 +192,28 @@ pub fn remember_disc(root: &Path, fingerprint: &str, disc: KnownDisc) {
     }
 }
 
+/// The highest season already filed for this show, if any.
+pub fn latest_season(root: &Path, show: &str) -> Option<u32> {
+    let pattern = regex::Regex::new(r"(?i)^Season (\d+)$").unwrap();
+    std::fs::read_dir(root.join("Shows").join(sanitise(show)))
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| pattern.captures(&e.file_name().to_string_lossy())?[1].parse().ok())
+        .max()
+}
+
+/// The season a disc belongs to when its label numbers the disc but not the season
+/// (`LITTLE_BRITAIN_DISC1`): disc 1 of a show already in the library starts the next
+/// season; a later disc continues the latest one.
+pub fn infer_season(root: &Path, show: &str, disc: Option<u32>) -> u32 {
+    match (latest_season(root, show), disc) {
+        (Some(s), Some(1)) => s + 1,
+        (Some(s), _) => s,
+        (None, _) => 1,
+    }
+}
+
 /// The episode number after the highest one already filed for this show and season, so
 /// disc 2 of a season carries on where disc 1 stopped without anyone typing it.
 pub fn next_episode(root: &Path, show: &str, season: u32) -> u32 {
@@ -347,6 +369,17 @@ mod tests {
         let disc = KnownDisc { kind: "movie".into(), name: "Evolution (2001)".into(), season: None };
         remember_disc(&root, "abc", disc.clone());
         assert_eq!(recall_disc(&root, "abc"), Some(disc));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn disc_one_of_a_known_show_starts_the_next_season() {
+        let root = std::env::temp_dir().join(format!("discreep-season-{}", std::process::id()));
+        assert_eq!(infer_season(&root, "Little Britain", Some(1)), 1);
+        std::fs::create_dir_all(episode_path(&root, "Little Britain", 1, 1).parent().unwrap()).unwrap();
+        assert_eq!(infer_season(&root, "Little Britain", Some(1)), 2);
+        assert_eq!(infer_season(&root, "Little Britain", Some(2)), 1);
+        assert_eq!(infer_season(&root, "Little Britain", None), 1);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

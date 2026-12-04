@@ -556,7 +556,7 @@ impl App {
         self.rows =
             (0..scan.title_sets.len()).map(|i| Row { selected: Some(i) == self.feature, episodes: 0 }).collect();
         // The ISO label, unless it's a placeholder ("DVD_VIDEO") and the UDF names do better.
-        let best = scan.identity.best_name().unwrap_or_else(|| library::clean_label(&scan.label));
+        let best = scan.identity.best_name().unwrap_or_else(|| scan.label.clone());
         let label = library::parse_label(&best);
         self.name_needed = library::is_generic_name(&label.name);
         self.movie_title = label.name.clone();
@@ -570,6 +570,16 @@ impl App {
                     .push(format!("Label reads \"{}\" - matched to \"{existing}\" already in the library", self.show));
             }
             self.show = existing;
+        }
+        if label.season.is_none() && label.disc.is_some() {
+            self.season = library::infer_season(&root, &self.show, label.disc);
+            if library::latest_season(&root, &self.show).is_some() {
+                self.log.push(format!(
+                    "Label numbers the disc ({}) but not the series - filing as season {}",
+                    label.disc.unwrap_or(0),
+                    self.season
+                ));
+            }
         }
         self.first_episode = library::next_episode(&root, &self.show, self.season);
 

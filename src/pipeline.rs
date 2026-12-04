@@ -307,15 +307,23 @@ fn rip_all(
         ctx.log(format!("{step}: {:.1} min, {:.2} GB", ts.duration() / 60.0, ts.size_bytes() as f64 / 1e9));
 
         let stream = staging.join(format!("{}_{}.vob", library::sanitise(&scan.label), ts.name()));
-        let extracted = disc::extract(&mut css, ts, &stream, ctx.cancel, &mut |done, total, bad| {
-            let label = format!(
-                "{step}: decrypting {:.2}/{:.2} GB{}",
-                done as f64 * 2048.0 / 1e9,
-                total as f64 * 2048.0 / 1e9,
-                if bad > 0 { format!(", {bad} bad sectors") } else { String::new() }
-            );
-            ctx.progress(done as f32 / total.max(1) as f32, label);
-        });
+        // A stream kept from a failed attempt is reused if it is whole: it saves ~25 minutes
+        // of drive time. (A partial stream is always deleted, so full size means complete.)
+        let kept = std::fs::metadata(&stream).is_ok_and(|m| m.len() == ts.size_bytes() && m.len() > 0);
+        let extracted = if kept {
+            ctx.log(format!("  reusing the decrypted stream kept from an earlier attempt: {}", stream.display()));
+            Ok(disc::ExtractResult { sectors: ts.size_bytes() / 2048, bad_sectors: 0 })
+        } else {
+            disc::extract(&mut css, ts, &stream, ctx.cancel, &mut |done, total, bad| {
+                let label = format!(
+                    "{step}: decrypting {:.2}/{:.2} GB{}",
+                    done as f64 * 2048.0 / 1e9,
+                    total as f64 * 2048.0 / 1e9,
+                    if bad > 0 { format!(", {bad} bad sectors") } else { String::new() }
+                );
+                ctx.progress(done as f32 / total.max(1) as f32, label);
+            })
+        };
         // A partial stream is useless (it can't be resumed) - don't leave it in staging.
         let extracted = match extracted {
             Ok(e) => e,
