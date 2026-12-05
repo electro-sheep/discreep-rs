@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::repeats::{self, Recurring};
 use crate::split::Part;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -28,6 +29,9 @@ pub struct SplitPlan {
     pub chapters: Vec<f64>,
     /// Black gaps (start, end) in seconds - where breaks usually belong.
     pub blacks: Vec<(f64, f64)>,
+    /// Opening titles and end credits found recurring in each episode.
+    #[serde(default)]
+    pub recurring: Vec<Recurring>,
     pub parts: Vec<Part>,
     /// The files the last cut wrote, so a re-cut can replace them.
     pub files: Vec<PathBuf>,
@@ -70,6 +74,20 @@ impl SplitPlan {
                 }
             })
             .collect()
+    }
+
+    /// Every break sits on recurring credits or titles: nothing to check by eye.
+    pub fn confident(&self) -> bool {
+        let cuts = self.cuts();
+        !cuts.is_empty() && cuts.iter().all(|&c| self.evidence(c).is_some())
+    }
+
+    /// What backs a break at `at`, in words, or None if only black gaps and chapters do.
+    pub fn evidence(&self, at: f64) -> Option<&'static str> {
+        repeats::landmark(at, &self.recurring).map(|k| match k {
+            repeats::Kind::Credits => "right after the end credits",
+            _ => "just before the opening titles",
+        })
     }
 
     /// Remove the kept video and this plan: the split is accepted as it stands.
@@ -184,6 +202,7 @@ mod tests {
             widescreen: true,
             chapters: vec![],
             blacks: vec![],
+            recurring: vec![],
             parts: parts(&[0.0, 100.0, 200.0, 300.0]),
             files: vec![],
         };

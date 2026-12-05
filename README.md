@@ -68,20 +68,24 @@ disc is, rips it, files it, checks it and ejects it, then waits for the next one
   season starts where disc 1 stopped.
 - **Extras.** A stretch that isn't episode-length is filed in `Shows/<Show>/extras/`.
   Little Britain S1 disc 1 had 74 minutes of extra sketches run on after its episodes.
-- **Reviewing episode breaks.** Where episodes are cut is a guess from black gaps,
-  chapters and the disc's own episode lengths. After splitting, the combined video is
-  kept in staging, and **✂ Review episodes** opens a timeline editor:
-  - a filmstrip of the whole disc, plus a close-up of 30 s, 2 min or 10 min around
-    the playhead;
-  - breaks as yellow markers to drag, drawn over black gaps (dark) and chapters (ticks);
-  - a large frame at the playhead, plus frames just before and after the selected break;
-  - keys: ←/→ move a break 1 s (Shift 0.1 s, Ctrl 10 s), B adds a break, Delete
-    removes one, S snaps one to the nearest black gap or chapter;
-  - each part can be switched between episode and extra.
-
-  **Re-cut** rewrites the episode files from the kept video in about a minute, with no
-  disc needed. Accepting the breaks deletes the kept video. Turn this off in Settings
-  if you don't want the disc space used.
+- **Recurring titles and credits.** The black-gap pass also fingerprints every frame
+  and looks for stretches that recur at least 8 minutes apart. A sequence that first
+  appears near the start of the disc is the opening titles, and one that ends just
+  before each opening is the credits. Each break goes on the longest black gap between
+  one episode's credits and the next episode's titles. A part with neither is an extra.
+  Doctor Who (a fast vortex, so only frame-exact matching works) and Peep Show series 3
+  (6 episodes, then 20 minutes of clips) both come out exactly right.
+- **Reviewing episode breaks.** When every break sits on recurring titles or credits,
+  the split is done and the combined video is deleted. Otherwise the video is kept, and
+  the review opens when the rip finishes (or later, from the prompt above the disc):
+  - an overview of the whole disc: episodes, titles (green) and credits (purple), and
+    each break marked confirmed (green) or black-gap-only (amber ⚠);
+  - the selected break up close: drag it (it snaps to black gaps; hold Alt not to),
+    with the last frame of one episode beside the first frame of the next;
+  - ←/→ nudge (Shift 0.1 s, Ctrl 10 s), ↑/↓ change break, Delete removes one,
+    double-click adds one, and the mouse wheel zooms the close-up;
+  - **Looks right** deletes the kept video. **Apply and finish** re-cuts the files
+    first (about a minute, no disc needed).
 - **Logs.** Every rip writes a log to `<library>/.discreep-logs/`, including bad
   sectors, dropped tracks, where each episode was cut, and each check result.
 
@@ -150,6 +154,7 @@ English subtitles, including forced ones.
 | Film years from Wikidata | `films.rs` |
 | Episode-break plans for review, and the editing rules | `review.rs` |
 | Episode-break timeline editor | `review_ui.rs` |
+| Recurring titles/credits: frame fingerprints and the breaks they imply | `repeats.rs` |
 | CD names and cover art | `musicbrainz.rs` |
 | CD verification and drive offset | `accuraterip.rs` |
 | GUI | `main.rs` |

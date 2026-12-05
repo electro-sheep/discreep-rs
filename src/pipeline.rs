@@ -15,6 +15,7 @@ use crate::dvdcss::DvdCss;
 use crate::library::{self, Integrity};
 use crate::media;
 use crate::musicbrainz::{self, Release};
+use crate::repeats;
 use crate::review::SplitPlan;
 use crate::split;
 
@@ -359,7 +360,7 @@ fn rip_all(
                 remux_and_verify(ctx, tools, ts, &stream, &dest, options, &step).map(|v| vec![format!("{title}: {v}")])
             }
             Target::Episodes { show, season, first_episode, count } => {
-                let first = next_episode.unwrap_or(*first_episode);
+                let first = never_overwrite(ctx, root, show, *season, next_episode.unwrap_or(*first_episode));
                 let combined = staging.join(format!("{}_{}.mkv", library::sanitise(&scan.label), ts.name()));
                 if *count == 1 {
                     let dest = library::episode_path(root, show, *season, first);
@@ -368,9 +369,9 @@ fn rip_all(
                         .map(|v| vec![format!("{show} S{season:02}E{first:02}: {v}")])
                 } else {
                     remux_and_verify(ctx, tools, ts, &stream, &combined, options, &step).and_then(|_| {
-                        let blacks = find_blacks(ctx, tools, &combined, &step)?;
-                        let parts = plan_parts(ctx, ts, &combined, tools, &blacks, *count)?;
-                        let plan = new_plan(scan, ts, &combined, root, show, *season, first, &blacks, parts);
+                        let scanned = scan_combined(ctx, tools, ts, &combined, &step)?;
+                        let parts = plan_parts(ctx, ts, &scanned, *count);
+                        let plan = new_plan(scan, ts, &combined, root, show, *season, first, scanned, parts);
                         let (lines, next) = cut_and_keep(ctx, tools, plan, options, &step)?;
                         next_episode = Some(next);
                         Ok(lines)
@@ -382,12 +383,12 @@ fn rip_all(
                 // matching length between long black gaps (or the disc's own episode chains).
                 let combined = staging.join(format!("{}_{}.mkv", library::sanitise(&scan.label), ts.name()));
                 remux_and_verify(ctx, tools, ts, &stream, &combined, options, &step).and_then(|_| {
-                    let blacks = find_blacks(ctx, tools, &combined, &step)?;
-                    let parts = plan_parts(ctx, ts, &combined, tools, &blacks, 0)?;
+                    let scanned = scan_combined(ctx, tools, ts, &combined, &step)?;
+                    let parts = plan_parts(ctx, ts, &scanned, 0);
                     if parts.iter().filter(|p| p.episode).count() >= 3 {
-                        let first = next_episode.unwrap_or(*first_episode);
+                        let first = never_overwrite(ctx, root, name, *season, next_episode.unwrap_or(*first_episode));
                         ctx.log(format!("  looks like TV - filing as {name} season {season}"));
-                        let plan = new_plan(scan, ts, &combined, root, name, *season, first, &blacks, parts);
+                        let plan = new_plan(scan, ts, &combined, root, name, *season, first, scanned, parts);
                         let (lines, next) = cut_and_keep(ctx, tools, plan, options, &step)?;
                         next_episode = Some(next);
                         Ok(lines)
@@ -482,45 +483,64 @@ fn remux_and_verify(
     Ok(line)
 }
 
-fn find_blacks(ctx: &Ctx, tools: &Tools, combined: &Path, step: &str) -> Result<Vec<media::Black>> {
-    ctx.progress(0.0, format!("{step}: finding episode boundaries (scanning for black frames)"));
-    media::detect_black(&tools.ffmpeg, combined)
+/// What one pass over the combined video found.
+struct Scanned {
+    total: f64,
+    blacks: Vec<media::Black>,
+    /// Opening titles and end credits that recur in each episode.
+    seqs: Vec<repeats::Recurring>,
 }
 
-/// Where the title divides. `count` >= 2: exactly that many episodes, placed by
-/// chapters and black gaps. Otherwise worked out from the disc and the video.
-fn plan_parts(
-    ctx: &Ctx,
-    ts: &TitleSet,
-    combined: &Path,
-    tools: &Tools,
-    blacks: &[media::Black],
-    count: usize,
-) -> Result<Vec<split::Part>> {
+fn scan_combined(ctx: &Ctx, tools: &Tools, ts: &TitleSet, combined: &Path, step: &str) -> Result<Scanned> {
     let (_, total) = media::probe(&tools.ffprobe, combined)?;
     let total = total.unwrap_or(ts.duration());
+    ctx.progress(0.0, format!("{step}: finding episode breaks (black gaps, recurring titles and credits)"));
+    let (blacks, prints, rate) = media::scan_video(&tools.ffmpeg, combined, total)?;
+    let seqs = repeats::recurring(&repeats::find_runs(&prints, rate), total);
+    let count = |k: repeats::Kind| seqs.iter().filter(|r| r.kind == k).count();
+    let (openings, credits) = (count(repeats::Kind::Opening), count(repeats::Kind::Credits));
+    if openings + credits > 0 {
+        ctx.log(format!("  recurring sequences: opening titles x{openings}, end credits x{credits}"));
+    }
+    Ok(Scanned { total, blacks, seqs })
+}
+
+/// Where the title divides. `count` >= 2: exactly that many episodes. Otherwise worked out
+/// from the disc and the video. Recurring opening titles and credits, where found, decide:
+/// they mark every episode, where black gaps and chapters only mark places one could end.
+fn plan_parts(ctx: &Ctx, ts: &TitleSet, scanned: &Scanned, count: usize) -> Vec<split::Part> {
+    let Scanned { total, blacks, seqs } = scanned;
+    let total = *total;
     let chapters = ts.chapters();
-    let blacks = blacks.to_vec();
-    Ok(if count >= 2 {
-        let cuts = split::find_boundaries(total, count, &chapters, &blacks);
+    let landmarks: Vec<f64> = repeats::breaks(total, seqs, blacks).iter().map(|b| b.at).collect();
+    if count >= 2 {
+        let mut cuts = split::find_boundaries(total, count, &chapters, blacks);
+        if landmarks.len() + 1 == count {
+            ctx.log("  breaks placed by the recurring titles and credits");
+            cuts = landmarks;
+        }
         let mut bounds = vec![0.0];
         bounds.extend(&cuts);
         bounds.push(total);
-        bounds.windows(2).map(|w| split::Part { start: w[0], end: w[1], episode: true }).collect()
+        return bounds.windows(2).map(|w| split::Part { start: w[0], end: w[1], episode: true }).collect();
+    }
+    let lengths = ts.episode_lengths();
+    let mut cuts = if !landmarks.is_empty() {
+        ctx.log(format!("  {} break(s) placed by the recurring titles and credits", landmarks.len()));
+        // After the last episode, black gaps still divide any extras.
+        let last = seqs.iter().map(|r| r.end).fold(0.0, f64::max);
+        let mut cuts = landmarks;
+        cuts.extend(split::detect_breaks(total, blacks).into_iter().filter(|&c| c > last + 60.0));
+        cuts
+    } else if lengths.is_empty() {
+        ctx.log("  episode count not given - finding breaks from long black gaps");
+        split::detect_breaks(total, blacks)
     } else {
-        let lengths = ts.episode_lengths();
-        let cuts = if lengths.is_empty() {
-            ctx.log("  episode count not given - finding breaks from long black gaps");
-            split::detect_breaks(total, &blacks)
-        } else {
-            ctx.log(format!(
-                "  episode count not given - the disc lists {} episodes as separate chains",
-                lengths.len()
-            ));
-            split::breaks_from_lengths(&lengths, &blacks)
-        };
-        split::classify(total, &cuts)
-    })
+        ctx.log(format!("  episode count not given - the disc lists {} episodes as separate chains", lengths.len()));
+        split::breaks_from_lengths(&lengths, blacks)
+    };
+    cuts.sort_by(f64::total_cmp);
+    repeats::mark_extras(split::classify(total, &cuts), seqs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -532,7 +552,7 @@ fn new_plan(
     show: &str,
     season: u32,
     first: u32,
-    blacks: &[media::Black],
+    scanned: Scanned,
     parts: Vec<split::Part>,
 ) -> SplitPlan {
     SplitPlan {
@@ -545,7 +565,8 @@ fn new_plan(
         total: parts.last().map_or(0.0, |p| p.end),
         widescreen: ts.info.widescreen,
         chapters: ts.chapters(),
-        blacks: blacks.iter().map(|b| (b.start, b.end)).collect(),
+        blacks: scanned.blacks.iter().map(|b| (b.start, b.end)).collect(),
+        recurring: scanned.seqs,
         parts,
         files: Vec::new(),
     }
@@ -562,9 +583,14 @@ fn cut_and_keep(
 ) -> Result<(Vec<String>, u32)> {
     let (lines, next, files) = split_episodes(ctx, tools, &plan, step)?;
     plan.files = files;
-    if options.keep_for_review {
+    if options.keep_for_review && !plan.confident() {
         plan.save()?;
-        ctx.log("  combined video kept - the episode breaks can be checked under Review episodes");
+        ctx.log("  some breaks rest on black gaps alone - combined video kept so they can be checked");
+    } else if options.keep_for_review {
+        ctx.log("  every break sits between one episode's credits and the next one's titles - no review needed");
+        if !options.keep_stream {
+            let _ = std::fs::remove_file(&plan.source);
+        }
     } else if !options.keep_stream {
         let _ = std::fs::remove_file(&plan.source);
     }
@@ -598,6 +624,21 @@ pub fn run_resplit(tools: Tools, mut plan: SplitPlan, tx: Sender<Event>, cancel:
     let _ = tx.send(Event::Done { ok, summary });
 }
 
+/// The first episode number to use: `wanted`, unless the season already has that episode
+/// (another disc of it was ripped, and the season or first episode wasn't changed) - then
+/// the next free number, so nothing already in the library is overwritten.
+fn never_overwrite(ctx: &Ctx, root: &Path, show: &str, season: u32, wanted: u32) -> u32 {
+    let free = library::next_episode(root, show, season);
+    if wanted >= free {
+        return wanted;
+    }
+    ctx.log(format!(
+        "  {show} season {season} already has episodes up to E{:02} - numbering this disc from E{free:02} so nothing is overwritten",
+        free - 1
+    ));
+    free
+}
+
 /// Cut `plan`'s parts out of its combined video into the library. Returns the summary
 /// lines, the next episode number and the files written.
 fn split_episodes(ctx: &Ctx, tools: &Tools, plan: &SplitPlan, step: &str) -> Result<(Vec<String>, u32, Vec<PathBuf>)> {
@@ -625,6 +666,9 @@ fn split_episodes(ctx: &Ctx, tools: &Tools, plan: &SplitPlan, step: &str) -> Res
         } else {
             (library::extra_path(root, show, season, extra), format!("{show} S{season:02} extra {extra}"))
         };
+        if dest.exists() {
+            bail!("{} already exists - not overwriting it (change the season or first episode)", dest.display());
+        }
         if let Some(dir) = dest.parent() {
             std::fs::create_dir_all(dir)?;
         }

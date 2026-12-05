@@ -1,24 +1,31 @@
-//! The episode-break review screen: two timelines (the whole disc, and a close-up around
-//! the playhead), each with a filmstrip; the breaks as draggable markers over black gaps
-//! and chapters; and large frames either side of the selected break, so a cut can be put
-//! exactly where one episode's credits end and the next one starts.
+//! The episode-break review screen, for the splits the automatic detection wasn't sure
+//! of. One overview of the whole disc (episodes, the recurring titles and credits, every
+//! break marked confirmed or not), then the selected break up close: a filmstrip to drag
+//! it along and the last frame of one episode beside the first of the next.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use discreep::media;
+use discreep::repeats::Kind;
 use discreep::review::{self, SplitPlan};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 
-/// Frame widths: filmstrip thumbnails, the frames beside a break, the playhead preview.
+/// Frame widths: filmstrip thumbnails, the frames either side of a break, the playhead.
 const THUMB_W: u32 = 128;
-const SIDE_W: u32 = 320;
-const PREVIEW_W: u32 = 480;
+const SIDE_W: u32 = 400;
 /// Textures kept at once; the oldest are dropped (and fetched again if needed).
 const CACHE: usize = 300;
-/// Pixels from a break within which a click or drag picks it up.
+/// Pixels from a break within which a click or drag picks it up, and from a black gap's
+/// end or a chapter within which a dragged break snaps to it.
 const GRAB: f32 = 8.0;
+
+const CONFIRMED: Color32 = Color32::from_rgb(90, 200, 110);
+const UNSURE: Color32 = Color32::from_rgb(245, 180, 40);
+const SELECTED: Color32 = Color32::WHITE;
+const OPENING: Color32 = Color32::from_rgb(70, 190, 120);
+const CREDITS: Color32 = Color32::from_rgb(170, 110, 220);
 
 type Key = (u64, u32); // (tenths of a second, width)
 
@@ -128,23 +135,27 @@ impl Frames {
 
 pub enum Action {
     None,
-    Recut,
-    Accept,
-    Close,
+    /// The breaks are right: re-cut first if they were changed, then delete the kept video.
+    Finish {
+        recut: bool,
+    },
+    /// Keep the video and come back to this later.
+    Later,
 }
 
 pub struct Review {
     pub plan: SplitPlan,
     /// The plan has changes not yet cut.
     pub edited: bool,
+    /// Where the frame preview is when no break is selected.
     playhead: f64,
     selected: Option<usize>,
     dragging: Option<usize>,
     /// The close-up's left edge, frozen while dragging in it so the view doesn't slide
     /// under the pointer.
     frozen_from: Option<f64>,
+    /// Seconds the close-up shows; the mouse wheel zooms it.
     span: f64,
-    confirm_accept: bool,
     frames: Frames,
 }
 
@@ -152,15 +163,16 @@ impl Review {
     pub fn new(plan: SplitPlan, ffmpeg: PathBuf) -> Self {
         let aspect = if plan.widescreen { 9.0 / 16.0 } else { 3.0 / 4.0 };
         let frames = Frames::new(ffmpeg, plan.source.clone(), aspect);
-        let first_cut = plan.cuts().first().copied();
+        let cuts = plan.cuts();
+        // Start on the first break nothing confirms - that's the one worth looking at.
+        let first = cuts.iter().position(|&c| plan.evidence(c).is_none()).or((!cuts.is_empty()).then_some(0));
         Self {
             edited: false,
-            playhead: first_cut.unwrap_or(0.0),
-            selected: first_cut.map(|_| 0),
+            playhead: first.map_or(0.0, |i| cuts[i]),
+            selected: first,
             dragging: None,
             frozen_from: None,
-            span: 120.0,
-            confirm_accept: false,
+            span: 60.0,
             frames,
             plan,
         }
@@ -179,30 +191,36 @@ impl Review {
         self.plan.parts.get(i + 1).map(|p| p.start)
     }
 
-    /// Move the selected break (or, with none selected, the playhead) by `by` seconds.
-    fn nudge(&mut self, by: f64) {
-        match self.selected {
-            Some(i) => {
-                if let Some(at) = self.cut_at(i) {
-                    review::move_cut(&mut self.plan.parts, i, at + by);
-                    self.playhead = self.plan.parts[i].end;
-                    self.edited = true;
-                }
-            }
-            None => self.playhead = (self.playhead + by).clamp(0.0, self.plan.total),
+    fn select(&mut self, i: usize) {
+        if let Some(at) = self.cut_at(i) {
+            self.selected = Some(i);
+            self.playhead = at;
         }
     }
 
-    fn jump_to_break(&mut self, forward: bool) {
-        let cuts = self.plan.cuts();
-        let next = if forward {
-            cuts.iter().position(|&c| c > self.playhead + 0.05)
-        } else {
-            cuts.iter().rposition(|&c| c < self.playhead - 0.05)
-        };
-        if let Some(i) = next {
-            self.selected = Some(i);
-            self.playhead = cuts[i];
+    fn move_selected(&mut self, to: f64) {
+        if let Some(i) = self.selected {
+            review::move_cut(&mut self.plan.parts, i, to);
+            self.playhead = self.plan.parts[i].end;
+            self.edited = true;
+        }
+    }
+
+    fn add_break(&mut self, at: f64) {
+        if let Some(i) = review::add_cut(&mut self.plan.parts, at) {
+            self.select(i);
+            self.edited = true;
+        }
+    }
+
+    fn remove_selected(&mut self) {
+        if let Some(i) = self.selected.take() {
+            review::remove_cut(&mut self.plan.parts, i);
+            self.edited = true;
+            let n = self.plan.cuts().len();
+            if n > 0 {
+                self.select(i.min(n - 1));
+            }
         }
     }
 
@@ -210,14 +228,13 @@ impl Review {
         if ui.ctx().memory(|m| m.focused().is_some()) {
             return;
         }
-        let (left, right, add, delete, snap, escape, m) = ui.input(|i| {
+        let (left, right, up, down, delete, m) = ui.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowLeft),
                 i.key_pressed(egui::Key::ArrowRight),
-                i.key_pressed(egui::Key::B),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
                 i.key_pressed(egui::Key::Delete),
-                i.key_pressed(egui::Key::S),
-                i.key_pressed(egui::Key::Escape),
                 i.modifiers,
             )
         });
@@ -228,47 +245,28 @@ impl Review {
         } else {
             1.0
         };
-        if left {
-            self.nudge(-step);
+        let by = if left {
+            -step
+        } else if right {
+            step
+        } else {
+            0.0
+        };
+        if by != 0.0 {
+            match self.selected.and_then(|i| self.cut_at(i)) {
+                Some(at) => self.move_selected(at + by),
+                None => self.playhead = (self.playhead + by).clamp(0.0, self.plan.total),
+            }
         }
-        if right {
-            self.nudge(step);
+        let n = self.plan.cuts().len();
+        if up && n > 0 {
+            self.select(self.selected.map_or(0, |i| i.saturating_sub(1)));
         }
-        if add {
-            self.add_break();
+        if down && n > 0 {
+            self.select(self.selected.map_or(0, |i| (i + 1).min(n - 1)));
         }
         if delete {
-            self.remove_break();
-        }
-        if snap {
-            self.snap_break();
-        }
-        if escape {
-            self.selected = None;
-        }
-    }
-
-    fn add_break(&mut self) {
-        if let Some(i) = review::add_cut(&mut self.plan.parts, self.playhead) {
-            self.selected = Some(i);
-            self.edited = true;
-        }
-    }
-
-    fn remove_break(&mut self) {
-        if let Some(i) = self.selected.take() {
-            review::remove_cut(&mut self.plan.parts, i);
-            self.edited = true;
-        }
-    }
-
-    fn snap_break(&mut self) {
-        let Some(i) = self.selected else { return };
-        let Some(at) = self.cut_at(i) else { return };
-        if let Some(to) = review::snap(at, &self.plan.blacks, &self.plan.chapters, 60.0) {
-            review::move_cut(&mut self.plan.parts, i, to);
-            self.playhead = self.plan.parts[i].end;
-            self.edited = true;
+            self.remove_selected();
         }
     }
 
@@ -276,264 +274,328 @@ impl Review {
         let mut action = Action::None;
         self.frames.receive(ui.ctx());
         self.keyboard(ui);
+        let cuts = self.plan.cuts();
+        let unsure = cuts.iter().filter(|&&c| self.plan.evidence(c).is_none()).count();
+        let episodes = self.plan.parts.iter().filter(|p| p.episode).count();
 
         ui.horizontal(|ui| {
-            ui.heading(format!("Episode breaks · {} season {}", self.plan.show, self.plan.season));
-            ui.label(format!("({}, {})", self.plan.label, review::timestamp(self.plan.total)));
-        });
-        ui.horizontal(|ui| {
-            ui.label("Season");
+            ui.heading(&self.plan.show);
+            ui.label("season");
             self.edited |= ui.add(egui::DragValue::new(&mut self.plan.season).range(0..=99)).changed();
-            ui.label("First episode");
+            ui.label("from episode");
             self.edited |= ui.add(egui::DragValue::new(&mut self.plan.first_episode).range(1..=999)).changed();
-            ui.separator();
-            let recut =
-                egui::Button::new(if self.edited { "✂ Re-cut episodes" } else { "✂ Re-cut episodes (no changes)" });
-            if ui
-                .add_enabled(!busy, recut)
-                .on_hover_text(
-                    "Rewrite the episode files from the kept video with these breaks - about a minute, no disc needed",
-                )
-                .clicked()
-            {
-                action = Action::Recut;
-            }
-            let size = std::fs::metadata(&self.plan.source).map_or(0.0, |m| m.len() as f64 / 1e9);
-            let accept = if self.confirm_accept {
-                format!("Click again: delete the kept video ({size:.1} GB)?")
-            } else {
-                format!("✔ Breaks are right - delete the kept video ({size:.1} GB)")
-            };
-            if ui.add_enabled(!busy && !self.edited, egui::Button::new(accept)).clicked() {
-                if self.confirm_accept {
-                    action = Action::Accept;
-                } else {
-                    self.confirm_accept = true;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Later").on_hover_text("Keep the video and come back to this").clicked() {
+                    action = Action::Later;
                 }
+                let (label, tip) = if self.edited {
+                    (
+                        "✂ Apply and finish",
+                        "Re-cut the episodes with these breaks (about a minute), then delete the kept video",
+                    )
+                } else {
+                    ("✔ Looks right", "The episodes are fine as they are: delete the kept video")
+                };
+                let size = std::fs::metadata(&self.plan.source).map_or(0.0, |m| m.len() as f64 / 1e9);
+                if ui
+                    .add_enabled(!busy, egui::Button::new(egui::RichText::new(label).strong()))
+                    .on_hover_text(format!("{tip} ({size:.1} GB)"))
+                    .clicked()
+                {
+                    action = Action::Finish { recut: self.edited };
+                }
+            });
+        });
+        ui.label(match (cuts.len(), unsure) {
+            (0, _) => format!("No breaks - the whole video is one {}.", if episodes == 1 { "episode" } else { "extra" }),
+            (n, 0) => format!("{episodes} episodes. All {n} breaks sit on the recurring titles or credits."),
+            (n, u) => format!(
+                "{episodes} episodes. {u} of {n} break(s) found from black gaps alone (marked ⚠) - check they fall between episodes."
+            ),
+        });
+        ui.add_space(6.0);
+
+        self.overview(ui);
+        ui.add_space(10.0);
+
+        if let Some(i) = self.selected
+            && let Some(at) = self.cut_at(i)
+        {
+            let names = self.plan.names();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(i > 0, egui::Button::new("◀")).on_hover_text("Previous break (↑)").clicked() {
+                    self.select(i - 1);
+                }
+                ui.strong(format!("Break {} of {}", i + 1, cuts.len()));
+                if ui.add_enabled(i + 1 < cuts.len(), egui::Button::new("▶")).on_hover_text("Next break (↓)").clicked()
+                {
+                    self.select(i + 1);
+                }
+                ui.label(format!("{} → {}  at {}", names[i], names[i + 1], review::timestamp(at)));
+                match self.plan.evidence(at) {
+                    Some(why) => ui.colored_label(CONFIRMED, format!("✔ {why}")),
+                    None => ui.colored_label(UNSURE, "⚠ black gap only"),
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Remove break").on_hover_text("Join these two parts (Delete)").clicked() {
+                        self.remove_selected();
+                    }
+                });
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.strong(format!("At {}", review::timestamp(self.playhead)));
+                if ui.button("Add a break here").clicked() {
+                    self.add_break(self.playhead);
+                }
+            });
+        }
+        let span = self.span.min(self.plan.total);
+        let centre = self.selected.and_then(|i| self.cut_at(i)).unwrap_or(self.playhead);
+        let from = self.frozen_from.unwrap_or_else(|| (centre - span / 2.0).clamp(0.0, self.plan.total - span));
+        self.close_up(ui, from, from + span);
+        ui.add_space(6.0);
+
+        ui.horizontal_top(|ui| match self.selected.and_then(|i| self.cut_at(i)) {
+            Some(at) => {
+                let names = self.plan.names();
+                let i = self.selected.unwrap_or(0);
+                self.frame(ui, (at - 0.5).max(0.0), &format!("Last of {}", names[i]));
+                self.frame(ui, at + 0.2, &format!("First of {}", names[i + 1]));
             }
-            if ui.button("Close").on_hover_text("Keep the video and come back to this later").clicked() {
-                action = Action::Close;
-            }
+            None => self.frame(ui, self.playhead, &review::timestamp(self.playhead)),
         });
         ui.small(
-            "Click a timeline to move the playhead; drag a yellow break to move it. Keys: ←/→ move the selected break \
-             (or the playhead) 1 s, Shift 0.1 s, Ctrl 10 s · B add a break at the playhead · Delete remove the \
-             selected break · S snap it to the nearest black gap or chapter · Esc deselect.",
+            "Drag a break to move it (it snaps to black gaps; hold Alt not to) · ←/→ nudge 1 s, Shift 0.1 s, Ctrl 10 s · \
+             double-click to add a break · mouse wheel over the close-up zooms",
         );
         ui.add_space(6.0);
-
-        ui.label("Whole disc");
-        self.timeline(ui, 0.0, self.plan.total, false);
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label("Close-up");
-            for (label, span) in [("30 s", 30.0), ("2 min", 120.0), ("10 min", 600.0)] {
-                ui.selectable_value(&mut self.span, span, label);
-            }
-        });
-        let span = self.span.min(self.plan.total);
-        let from = self.frozen_from.unwrap_or_else(|| (self.playhead - span / 2.0).clamp(0.0, self.plan.total - span));
-        self.timeline(ui, from, from + span, true);
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            if ui.button("⏮ Previous break").clicked() {
-                self.jump_to_break(false);
-            }
-            for (label, by) in [("−10 s", -10.0), ("−1 s", -1.0), ("−0.1 s", -0.1)] {
-                if ui.button(label).clicked() {
-                    self.nudge(by);
-                }
-            }
-            ui.monospace(review::timestamp(self.playhead));
-            for (label, by) in [("+0.1 s", 0.1), ("+1 s", 1.0), ("+10 s", 10.0)] {
-                if ui.button(label).clicked() {
-                    self.nudge(by);
-                }
-            }
-            if ui.button("Next break ⏭").clicked() {
-                self.jump_to_break(true);
-            }
-            ui.separator();
-            if ui.button("Add break at playhead").clicked() {
-                self.add_break();
-            }
-            if ui.add_enabled(self.selected.is_some(), egui::Button::new("Remove break")).clicked() {
-                self.remove_break();
-            }
-            if ui
-                .add_enabled(self.selected.is_some(), egui::Button::new("Snap to black / chapter"))
-                .on_hover_text("Move the selected break to the nearest black gap or chapter within a minute")
-                .clicked()
-            {
-                self.snap_break();
-            }
-            match self.selected {
-                Some(_) => ui.label("(the arrows move the selected break)"),
-                None => ui.label("(no break selected - the arrows move the playhead)"),
-            };
-        });
-        ui.add_space(6.0);
-
-        let names = self.plan.names();
-        ui.horizontal_top(|ui| {
-            self.frame(ui, self.playhead, PREVIEW_W, &format!("Playhead {}", review::timestamp(self.playhead)));
-            if let Some(i) = self.selected
-                && let Some(at) = self.cut_at(i)
-            {
-                ui.add_space(12.0);
-                self.frame(ui, (at - 0.5).max(0.0), SIDE_W, &format!("End of {} (½ s before)", names[i]));
-                self.frame(ui, at + 0.2, SIDE_W, &format!("Start of {}", names[i + 1]));
-            }
-        });
-        ui.add_space(6.0);
-        self.parts_table(ui, &names);
+        self.parts_list(ui);
         action
     }
 
-    fn frame(&mut self, ui: &mut egui::Ui, at: f64, width: u32, caption: &str) {
-        let size = vec2(width as f32, self.frames.height(width) as f32);
+    fn frame(&mut self, ui: &mut egui::Ui, at: f64, caption: &str) {
+        let size = vec2(SIDE_W as f32, self.frames.height(SIDE_W) as f32);
         ui.vertical(|ui| {
             ui.small(caption);
-            match self.frames.get(at, width) {
+            match self.frames.get(at, SIDE_W) {
                 Some(tex) => {
                     ui.add(egui::Image::new(&tex).fit_to_exact_size(size));
                 }
                 None => {
                     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                     ui.painter().rect_filled(rect, 2.0, Color32::from_gray(30));
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        "loading…",
-                        FontId::proportional(12.0),
-                        Color32::GRAY,
-                    );
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 }
             }
         });
     }
 
-    fn parts_table(&mut self, ui: &mut egui::Ui, names: &[String]) {
+    fn parts_list(&mut self, ui: &mut egui::Ui) {
+        let names = self.plan.names();
         let mut toggle = None;
-        egui::Grid::new("review_parts").striped(true).spacing([16.0, 3.0]).show(ui, |ui| {
-            for h in ["Part", "Filed as", "Start", "End", "Length", ""] {
-                ui.strong(h);
-            }
-            ui.end_row();
-            for (i, p) in self.plan.parts.iter().enumerate() {
-                ui.label(format!("{}", i + 1));
-                ui.label(&names[i]);
-                if ui.link(review::timestamp(p.start)).on_hover_text("Go there").clicked() {
-                    self.playhead = p.start;
-                    self.selected = i.checked_sub(1);
+        let mut go = None;
+        egui::CollapsingHeader::new(format!("Files ({})", names.len())).default_open(false).show(ui, |ui| {
+            egui::Grid::new("review_parts").striped(true).spacing([16.0, 3.0]).show(ui, |ui| {
+                for (i, p) in self.plan.parts.iter().enumerate() {
+                    ui.label(&names[i]);
+                    if ui.link(review::timestamp(p.start)).on_hover_text("Go to its start").clicked() {
+                        go = Some(i);
+                    }
+                    ui.label(format!("{:.1} min", (p.end - p.start) / 60.0));
+                    let mut extra = !p.episode;
+                    if ui
+                        .checkbox(&mut extra, "extra")
+                        .on_hover_text("File this part under extras, not as an episode")
+                        .changed()
+                    {
+                        toggle = Some(i);
+                    }
+                    ui.end_row();
                 }
-                ui.label(review::timestamp(p.end));
-                ui.label(format!("{:.1} min", (p.end - p.start) / 60.0));
-                if ui.button(if p.episode { "Episode → make extra" } else { "Extra → make episode" }).clicked() {
-                    toggle = Some(i);
-                }
-                ui.end_row();
-            }
+            });
         });
         if let Some(i) = toggle {
             self.plan.parts[i].episode = !self.plan.parts[i].episode;
             self.edited = true;
         }
+        match go {
+            Some(0) => {
+                self.selected = None;
+                self.playhead = 0.0;
+            }
+            Some(i) => self.select(i - 1),
+            None => {}
+        }
     }
 
-    /// One timeline over `[from, to]`: a filmstrip, then the parts with black gaps,
-    /// chapters, breaks and the playhead.
-    fn timeline(&mut self, ui: &mut egui::Ui, from: f64, to: f64, close_up: bool) {
-        let strip_h = self.frames.height(THUMB_W) as f32 * 0.75;
-        let bar_h = 26.0;
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), strip_h + bar_h), Sense::click_and_drag());
+    /// Where a break dragged to `t` lands: the end of a black gap or a chapter within
+    /// `GRAB` pixels, else `t`.
+    fn snapped(&self, t: f64, secs_per_px: f64) -> f64 {
+        review::snap(t, &self.plan.blacks, &self.plan.chapters, secs_per_px * GRAB as f64).unwrap_or(t)
+    }
+
+    fn overview(&mut self, ui: &mut egui::Ui) {
+        let total = self.plan.total;
+        let strip_h = 44.0;
+        let bar_h = 22.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), strip_h + bar_h + 8.0), Sense::click());
         let painter = ui.painter_at(rect);
+        let x_of = |t: f64| rect.left() + (t / total.max(0.001)) as f32 * rect.width();
+        let t_of = |x: f32| (((x - rect.left()) / rect.width()) as f64 * total).clamp(0.0, total);
+        self.filmstrip(&painter, Rect::from_min_size(rect.min, vec2(rect.width(), strip_h)), 0.0, total);
+        let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + strip_h), vec2(rect.width(), bar_h));
+        self.parts_bar(&painter, bar, 0.0, total);
+        let cuts = self.plan.cuts();
+        for (i, &c) in cuts.iter().enumerate() {
+            let x = x_of(c);
+            let color = if self.selected == Some(i) {
+                SELECTED
+            } else if self.plan.evidence(c).is_some() {
+                CONFIRMED
+            } else {
+                UNSURE
+            };
+            painter.line_segment([pos2(x, rect.top()), pos2(x, bar.bottom())], Stroke::new(2.0, color));
+            painter.add(egui::Shape::convex_polygon(
+                vec![pos2(x - 6.0, rect.bottom()), pos2(x + 6.0, rect.bottom()), pos2(x, bar.bottom())],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        if resp.double_clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            self.add_break(t_of(p.x));
+        } else if resp.clicked()
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            // Pick the nearest break; with none near, look at that moment instead.
+            let near = cuts
+                .iter()
+                .enumerate()
+                .map(|(i, &c)| (i, (x_of(c) - p.x).abs()))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .filter(|(_, d)| *d <= GRAB * 2.0);
+            match near {
+                Some((i, _)) => self.select(i),
+                None => {
+                    self.selected = None;
+                    self.playhead = t_of(p.x);
+                }
+            }
+        }
+        resp.on_hover_text("Click a break to look at it · double-click to add one");
+    }
+
+    /// A filmstrip over `[from, to]` on a fixed grid, so frames are reused as a view slides.
+    fn filmstrip(&mut self, painter: &egui::Painter, rect: Rect, from: f64, to: f64) {
         let span = (to - from).max(0.001);
         let total = self.plan.total;
-        let x_of = |t: f64| rect.left() + ((t - from) / span) as f32 * rect.width();
-        let t_of = |x: f32| (from + ((x - rect.left()) / rect.width()) as f64 * span).clamp(0.0, total);
-
-        // Filmstrip on a fixed grid, so frames are reused as the close-up slides.
-        let count = (rect.width() / (THUMB_W as f32 * 0.75)).floor().max(1.0) as usize;
+        let thumb_w = rect.height() / self.frames.aspect as f32;
+        let count = (rect.width() / thumb_w).floor().max(1.0) as usize;
         let step = span / count as f64;
         let first = (from / step).floor() as i64;
         let cell_w = rect.width() / count as f32;
-        painter.rect_filled(Rect::from_min_size(rect.min, vec2(rect.width(), strip_h)), 0.0, Color32::from_gray(20));
+        painter.rect_filled(rect, 0.0, Color32::from_gray(20));
         for k in first..=first + count as i64 + 1 {
             let t = (k as f64 + 0.5) * step;
             if t < 0.0 || t > total {
                 continue;
             }
-            let cell =
-                Rect::from_center_size(pos2(x_of(t), rect.top() + strip_h / 2.0), vec2(cell_w - 2.0, strip_h - 2.0));
+            let x = rect.left() + ((t - from) / span) as f32 * rect.width();
+            let cell = Rect::from_center_size(pos2(x, rect.center().y), vec2(cell_w - 2.0, rect.height() - 2.0));
             if let Some(tex) = self.frames.get(t, THUMB_W) {
                 painter.image(tex.id(), cell, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             }
         }
+    }
 
-        // Parts.
-        let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + strip_h), vec2(rect.width(), bar_h));
+    /// Episodes and extras, with the recurring titles and credits and the black gaps.
+    fn parts_bar(&self, painter: &egui::Painter, bar: Rect, from: f64, to: f64) {
+        let span = (to - from).max(0.001);
+        let x_of = |t: f64| bar.left() + ((t.clamp(from, to) - from) / span) as f32 * bar.width();
         let names = self.plan.names();
         for (i, p) in self.plan.parts.iter().enumerate() {
             if p.end < from || p.start > to {
                 continue;
             }
-            let r =
-                Rect::from_min_max(pos2(x_of(p.start.max(from)), bar.top()), pos2(x_of(p.end.min(to)), bar.bottom()));
+            let r = Rect::from_min_max(pos2(x_of(p.start), bar.top()), pos2(x_of(p.end), bar.bottom()));
             let color = match (p.episode, i % 2) {
                 (true, 0) => Color32::from_rgb(45, 95, 170),
                 (true, _) => Color32::from_rgb(60, 120, 200),
                 (false, _) => Color32::from_gray(85),
             };
             painter.rect_filled(r, 0.0, color);
-            if r.width() > 50.0 {
+            if r.width() > 60.0 {
                 painter.text(r.center(), Align2::CENTER_CENTER, &names[i], FontId::proportional(12.0), Color32::WHITE);
             }
         }
-        // Black gaps and chapters.
+        for r in &self.plan.recurring {
+            let color = match r.kind {
+                Kind::Opening => OPENING,
+                Kind::Credits => CREDITS,
+                Kind::Other => continue,
+            };
+            if r.end < from || r.start > to {
+                continue;
+            }
+            let (x0, x1) = (x_of(r.start), x_of(r.end));
+            painter.rect_filled(
+                Rect::from_min_max(pos2(x0, bar.top()), pos2(x1.max(x0 + 2.0), bar.top() + 5.0)),
+                0.0,
+                color,
+            );
+        }
         for &(s, e) in &self.plan.blacks {
             if e < from || s > to {
                 continue;
             }
-            let (x0, x1) = (x_of(s.max(from)), x_of(e.min(to)).max(x_of(s.max(from)) + 2.0));
+            let (x0, x1) = (x_of(s), x_of(e));
             painter.rect_filled(
-                Rect::from_min_max(pos2(x0, bar.bottom() - 8.0), pos2(x1, bar.bottom())),
+                Rect::from_min_max(pos2(x0, bar.bottom() - 5.0), pos2(x1.max(x0 + 1.0), bar.bottom())),
                 0.0,
-                Color32::from_rgb(10, 10, 10),
+                Color32::BLACK,
             );
         }
-        for &c in &self.plan.chapters {
-            if (from..=to).contains(&c) {
-                let x = x_of(c);
-                painter.line_segment(
-                    [pos2(x, bar.top()), pos2(x, bar.top() + 6.0)],
-                    Stroke::new(1.0, Color32::LIGHT_GRAY),
-                );
-            }
-        }
-        // Breaks.
+    }
+
+    /// The close-up: a filmstrip and the parts over `[from, to]`, with the breaks to drag.
+    fn close_up(&mut self, ui: &mut egui::Ui, from: f64, to: f64) {
+        let strip_h = self.frames.height(THUMB_W) as f32 * 0.75;
+        let bar_h = 24.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), strip_h + bar_h), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        let span = (to - from).max(0.001);
+        let total = self.plan.total;
+        let x_of = |t: f64| rect.left() + ((t - from) / span) as f32 * rect.width();
+        let t_of = |x: f32| (from + ((x - rect.left()) / rect.width()) as f64 * span).clamp(0.0, total);
+        let secs_per_px = span / rect.width().max(1.0) as f64;
+        self.filmstrip(&painter, Rect::from_min_size(rect.min, vec2(rect.width(), strip_h)), from, to);
+        let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + strip_h), vec2(rect.width(), bar_h));
+        self.parts_bar(&painter, bar, from, to);
+
         let cuts = self.plan.cuts();
         for (i, &c) in cuts.iter().enumerate() {
             if !(from..=to).contains(&c) {
                 continue;
             }
             let x = x_of(c);
-            let selected = self.selected == Some(i);
-            let color = if selected { Color32::from_rgb(255, 150, 0) } else { Color32::from_rgb(240, 210, 40) };
-            painter.line_segment(
-                [pos2(x, rect.top()), pos2(x, rect.bottom())],
-                Stroke::new(if selected { 3.0 } else { 2.0 }, color),
-            );
+            let color = if self.selected == Some(i) {
+                Color32::from_rgb(255, 230, 60)
+            } else if self.plan.evidence(c).is_some() {
+                CONFIRMED
+            } else {
+                UNSURE
+            };
+            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(3.0, color));
             painter.add(egui::Shape::convex_polygon(
-                vec![pos2(x - 6.0, rect.top()), pos2(x + 6.0, rect.top()), pos2(x, rect.top() + 9.0)],
+                vec![pos2(x - 7.0, rect.top()), pos2(x + 7.0, rect.top()), pos2(x, rect.top() + 10.0)],
                 color,
                 Stroke::NONE,
             ));
         }
-        // Playhead, and the time under the pointer.
-        if (from..=to).contains(&self.playhead) {
+        if self.selected.is_none() && (from..=to).contains(&self.playhead) {
             let x = x_of(self.playhead);
             painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.5, Color32::WHITE));
         }
@@ -549,9 +611,12 @@ impl Review {
                 FontId::monospace(11.0),
                 Color32::WHITE,
             );
+            let zoom = ui.input(|i| i.smooth_scroll_delta.y);
+            if zoom != 0.0 {
+                self.span = (self.span * (1.0 - zoom as f64 / 300.0)).clamp(10.0, 1200.0);
+            }
         }
 
-        // Interaction.
         let near_cut = |x: f32| {
             cuts.iter()
                 .enumerate()
@@ -565,38 +630,39 @@ impl Review {
             && let Some(pos) = resp.interact_pointer_pos()
         {
             self.dragging = near_cut(pos.x);
-            if self.dragging.is_some() {
-                self.selected = self.dragging;
+            if let Some(i) = self.dragging {
+                self.select(i);
             }
-            if close_up {
-                self.frozen_from = Some(from);
-            }
+            self.frozen_from = Some(from);
         }
         if resp.dragged()
             && let Some(pos) = resp.interact_pointer_pos()
         {
             let t = t_of(pos.x.clamp(rect.left(), rect.right()));
             match self.dragging {
-                Some(i) => {
-                    review::move_cut(&mut self.plan.parts, i, t);
-                    self.playhead = self.plan.parts[i].end;
-                    self.edited = true;
+                Some(_) => {
+                    let free = ui.input(|i| i.modifiers.alt);
+                    self.move_selected(if free { t } else { self.snapped(t, secs_per_px) });
                 }
-                None => self.playhead = t,
+                None => {
+                    self.selected = None;
+                    self.playhead = t;
+                }
             }
         }
         if resp.drag_stopped() {
             self.dragging = None;
             self.frozen_from = None;
         }
-        if resp.clicked()
+        if resp.double_clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            self.add_break(self.snapped(t_of(pos.x), secs_per_px));
+        } else if resp.clicked()
             && let Some(pos) = resp.interact_pointer_pos()
         {
             match near_cut(pos.x) {
-                Some(i) => {
-                    self.selected = Some(i);
-                    self.playhead = cuts[i];
-                }
+                Some(i) => self.select(i),
                 None => {
                     self.selected = None;
                     self.playhead = t_of(pos.x);

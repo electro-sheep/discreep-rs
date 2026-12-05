@@ -206,6 +206,8 @@ struct App {
     pending_reviews: Vec<SplitPlan>,
     /// The running job is a re-cut (not a rip).
     recutting: bool,
+    /// ...after which the review is finished and its kept video deleted.
+    finish_after_recut: bool,
 }
 
 /// Look `name` up on Wikidata off the UI thread; the answer arrives on the receiver.
@@ -265,6 +267,7 @@ impl App {
             review: None,
             pending_reviews: vec![],
             recutting: false,
+            finish_after_recut: false,
         };
         app.refresh_reviews();
         app
@@ -683,7 +686,7 @@ impl App {
         }
     }
 
-    fn start_recut(&mut self) {
+    fn start_recut(&mut self, finish: bool) {
         let Some(r) = &self.review else { return };
         let tools = match self.tools() {
             Ok(t) => t,
@@ -699,6 +702,7 @@ impl App {
         self.rx = Some(rx);
         self.busy = true;
         self.recutting = true;
+        self.finish_after_recut = finish;
         self.last_result = None;
         std::thread::spawn(move || pipeline::run_resplit(tools, plan, tx, cancel));
     }
@@ -709,16 +713,24 @@ impl App {
         let action = egui::ScrollArea::vertical().show(ui, |ui| r.ui(ui, busy)).inner;
         match action {
             review_ui::Action::None => {}
-            review_ui::Action::Recut => self.start_recut(),
-            review_ui::Action::Accept => {
-                if let Some(r) = self.review.take() {
-                    r.plan.discard();
-                    self.log
-                        .push(format!("{} season {}: breaks accepted, kept video deleted", r.plan.show, r.plan.season));
-                }
-                self.refresh_reviews();
-            }
-            review_ui::Action::Close => self.review = None,
+            review_ui::Action::Finish { recut: true } => self.start_recut(true),
+            review_ui::Action::Finish { recut: false } => self.finish_review(),
+            review_ui::Action::Later => self.review = None,
+        }
+    }
+
+    /// The open review's breaks are right: delete its kept video, close it, and open the
+    /// next one waiting, if any.
+    fn finish_review(&mut self) {
+        if let Some(r) = self.review.take() {
+            r.plan.discard();
+            self.log.push(format!("{} season {}: episode breaks done, kept video deleted", r.plan.show, r.plan.season));
+        }
+        self.refresh_reviews();
+        if !self.busy
+            && let Some(next) = self.pending_reviews.first().cloned()
+        {
+            self.open_review(next);
         }
     }
 
@@ -727,6 +739,7 @@ impl App {
         let mut finished = false;
         let mut scanned = None;
         let mut cd_scanned = None;
+        let mut finish_review = false;
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 Event::Log(l) => self.log.push(l),
@@ -744,6 +757,7 @@ impl App {
                         {
                             r.reload(plan);
                         }
+                        finish_review = ok && std::mem::take(&mut self.finish_after_recut);
                     } else if ok && self.scan.is_some() && !summary.starts_with("Scan") && !self.fingerprint.is_empty()
                     {
                         let disc = library::KnownDisc {
@@ -764,7 +778,16 @@ impl App {
             self.busy = false;
             self.rx = None;
             self.progress = 0.0;
+            let before: Vec<PathBuf> = self.pending_reviews.iter().map(|p| p.source.clone()).collect();
             self.refresh_reviews();
+            if finish_review {
+                self.finish_review();
+            } else if self.review.is_none()
+                && let Some(new) = self.pending_reviews.iter().find(|p| !before.contains(&p.source)).cloned()
+            {
+                // A split just finished that the titles and credits couldn't confirm: show it.
+                self.open_review(new);
+            }
         }
         match (scanned, cd_scanned) {
             (Some(s), _) => self.on_scanned(s),
@@ -906,24 +929,6 @@ impl eframe::App for App {
                 if ui.add_enabled(!self.busy, egui::Button::new("Eject")).clicked() {
                     tools::eject(&self.settings.drive);
                 }
-                if !self.pending_reviews.is_empty() {
-                    let mut open = None;
-                    ui.menu_button(format!("✂ Review episodes ({})", self.pending_reviews.len()), |ui| {
-                        for plan in &self.pending_reviews {
-                            let eps = plan.parts.iter().filter(|p| p.episode).count();
-                            let label = format!("{} season {} - {eps} episode(s) from {}", plan.show, plan.season, plan.label);
-                            if ui.button(label).clicked() {
-                                open = Some(plan.clone());
-                                ui.close();
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text("Check where each episode was cut, and move the breaks if they're off");
-                    if let Some(plan) = open {
-                        self.open_review(plan);
-                    }
-                }
                 ui.checkbox(&mut self.settings.auto_rip, "Auto-rip")
                     .on_hover_text("Rip each disc as soon as it's inserted, then eject. Names come from the disc label; logs go to <library>\\.discreep-logs");
                 ui.separator();
@@ -952,7 +957,7 @@ impl eframe::App for App {
                 });
                 ui.checkbox(&mut self.settings.english_only, "English only - English audio and subtitles (forced subs included); other dubs and subtitle languages are dropped");
                 ui.checkbox(&mut self.settings.keep_stream, "Keep the decrypted stream after remuxing (always kept if a remux fails)");
-                ui.checkbox(&mut self.settings.keep_for_review, "After splitting episodes, keep the combined video so the breaks can be reviewed and re-cut (deleted when you accept them)");
+                ui.checkbox(&mut self.settings.keep_for_review, "When episode breaks can't be confirmed by the recurring titles and credits, keep the combined video so they can be checked and re-cut");
                 ui.checkbox(&mut self.settings.eject_when_done, "Eject the disc when finished");
                 ui.checkbox(&mut self.settings.cd_secure, "CD secure mode - read tracks AccurateRip can't vouch for twice and compare");
                 ui.horizontal(|ui| {
@@ -999,6 +1004,24 @@ impl eframe::App for App {
             if self.review.is_some() {
                 self.review_panel(ui);
                 return;
+            }
+            if let Some(plan) = self.pending_reviews.first().cloned() {
+                let more = self.pending_reviews.len() - 1;
+                egui::Frame::new().fill(egui::Color32::from_rgb(70, 55, 15)).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let unsure = plan.cuts().iter().filter(|&&c| plan.evidence(c).is_none()).count();
+                        ui.label(format!(
+                            "⚠ {} season {}: {unsure} episode break(s) worth a quick look{}",
+                            plan.show,
+                            plan.season,
+                            if more > 0 { format!(" (and {more} more disc(s))") } else { String::new() }
+                        ));
+                        if ui.button("Check now").clicked() {
+                            self.open_review(plan);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
             }
             if self.cd.is_some() {
                 self.cd_panel(ui);
@@ -1080,7 +1103,10 @@ impl eframe::App for App {
                         ui.label("Show");
                         ui.add(egui::TextEdit::singleline(&mut self.show).desired_width(260.0));
                         ui.label("Season");
-                        ui.add(egui::DragValue::new(&mut self.season).range(0..=99));
+                        if ui.add(egui::DragValue::new(&mut self.season).range(0..=99)).changed() {
+                            // Carry on from what this season already has, never over it.
+                            self.first_episode = library::next_episode(&root, &self.show, self.season);
+                        }
                         ui.label("First episode on this disc");
                         ui.add(egui::DragValue::new(&mut self.first_episode).range(1..=999));
                     });
@@ -1105,7 +1131,10 @@ impl eframe::App for App {
                         ui.label("Name");
                         ui.add(egui::TextEdit::singleline(&mut self.show).desired_width(260.0));
                         ui.label("Season if TV");
-                        ui.add(egui::DragValue::new(&mut self.season).range(0..=99));
+                        if ui.add(egui::DragValue::new(&mut self.season).range(0..=99)).changed() {
+                            // Carry on from what this season already has, never over it.
+                            self.first_episode = library::next_episode(&root, &self.show, self.season);
+                        }
                         ui.label("First episode");
                         ui.add(egui::DragValue::new(&mut self.first_episode).range(1..=999));
                     });

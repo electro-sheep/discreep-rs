@@ -300,6 +300,40 @@ pub fn detect_black(ffmpeg: &Path, file: &Path) -> Result<Vec<Black>> {
     Ok(parse_blackdetect(&String::from_utf8_lossy(&out.stderr)))
 }
 
+/// Black gaps, and a fingerprint of every frame (for finding the titles and credits that
+/// recur in each episode), in one decoding pass. Returns the gaps, the fingerprints and
+/// the frame rate they were taken at.
+pub fn scan_video(ffmpeg: &Path, file: &Path, total: f64) -> Result<(Vec<Black>, Vec<crate::repeats::Print>, f64)> {
+    use crate::repeats::{THUMB_H, THUMB_W, print};
+    use std::io::Read;
+    let mut child = quiet_command(ffmpeg)
+        .args(["-hide_banner", "-nostdin", "-nostats", "-i"])
+        .arg(file)
+        .args(["-map", "0:v:0", "-an", "-sn", "-fps_mode", "passthrough", "-vf"])
+        .arg(format!("blackdetect=d=0.5:pic_th=0.95,scale={THUMB_W}:{THUMB_H}:flags=area,format=gray"))
+        .args(["-f", "rawvideo", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not run ffmpeg")?;
+    let mut stderr = child.stderr.take().context("no stderr")?;
+    let log = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    let mut stdout = child.stdout.take().context("no stdout")?;
+    let mut prints = Vec::new();
+    let mut thumb = vec![0u8; THUMB_W * THUMB_H];
+    while stdout.read_exact(&mut thumb).is_ok() {
+        prints.push(print(&thumb));
+    }
+    child.wait()?;
+    let blacks = parse_blackdetect(&log.join().unwrap_or_default());
+    let rate = if total > 0.0 { prints.len() as f64 / total } else { 25.0 };
+    Ok((blacks, prints, rate))
+}
+
 /// One frame of `file` at `at` seconds, scaled to `width` x `height`, as RGBA bytes -
 /// for the review timeline. Seeks to the keyframe before `at`, which on a DVD is within
 /// half a second, then decodes forward to the exact time.
