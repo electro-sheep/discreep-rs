@@ -226,12 +226,17 @@ impl App {
         let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
         let watch = Arc::new(Mutex::new(DriveWatch { drive: settings.drive.clone(), disc: None }));
         let w = watch.clone();
+        let wake = cc.egui_ctx.clone();
         std::thread::spawn(move || {
             loop {
                 let drive = w.lock().map(|g| g.drive.clone()).unwrap_or_default();
                 let disc = tools::disc_identity(&drive);
-                if let Ok(mut g) = w.lock() {
+                if let Ok(mut g) = w.lock()
+                    && g.disc != disc
+                {
                     g.disc = disc;
+                    // Wake the app even if its window is minimized or behind others.
+                    wake.request_repaint();
                 }
                 std::thread::sleep(std::time::Duration::from_secs(3));
             }
@@ -882,8 +887,9 @@ impl eframe::App for App {
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    /// Runs before every frame and also while the window is minimized or hidden (`ui` does
+    /// not), so a disc inserted with the window out of sight is still picked up and ripped.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
         self.poll_film_lookup();
         if self.busy {
@@ -895,7 +901,9 @@ impl eframe::App for App {
         } else if self.settings.auto_rip {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
+    }
 
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
