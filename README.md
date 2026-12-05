@@ -68,6 +68,20 @@ disc is, rips it, files it, checks it and ejects it, then waits for the next one
   season starts where disc 1 stopped.
 - **Extras.** A stretch that isn't episode-length is filed in `Shows/<Show>/extras/`.
   Little Britain S1 disc 1 had 74 minutes of extra sketches run on after its episodes.
+- **Reviewing episode breaks.** Where episodes are cut is a guess from black gaps,
+  chapters and the disc's own episode lengths. After splitting, the combined video is
+  kept in staging, and **✂ Review episodes** opens a timeline editor:
+  - a filmstrip of the whole disc, plus a close-up of 30 s, 2 min or 10 min around
+    the playhead;
+  - breaks as yellow markers to drag, drawn over black gaps (dark) and chapters (ticks);
+  - a large frame at the playhead, plus frames just before and after the selected break;
+  - keys: ←/→ move a break 1 s (Shift 0.1 s, Ctrl 10 s), B adds a break, Delete
+    removes one, S snaps one to the nearest black gap or chapter;
+  - each part can be switched between episode and extra.
+
+  **Re-cut** rewrites the episode files from the kept video in about a minute, with no
+  disc needed. Accepting the breaks deletes the kept video. Turn this off in Settings
+  if you don't want the disc space used.
 - **Logs.** Every rip writes a log to `<library>/.discreep-logs/`, including bad
   sectors, dropped tracks, where each episode was cut, and each check result.
 
@@ -134,6 +148,8 @@ English subtitles, including forced ones.
 | Audio CD: table of contents, raw reads, disc ID (Windows + Linux) | `cd.rs` |
 | Disc names (ISO/UDF/provider) and fingerprint | `identity.rs` |
 | Film years from Wikidata | `films.rs` |
+| Episode-break plans for review, and the editing rules | `review.rs` |
+| Episode-break timeline editor | `review_ui.rs` |
 | CD names and cover art | `musicbrainz.rs` |
 | CD verification and drive offset | `accuraterip.rs` |
 | GUI | `main.rs` |

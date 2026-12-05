@@ -300,6 +300,25 @@ pub fn detect_black(ffmpeg: &Path, file: &Path) -> Result<Vec<Black>> {
     Ok(parse_blackdetect(&String::from_utf8_lossy(&out.stderr)))
 }
 
+/// One frame of `file` at `at` seconds, scaled to `width` x `height`, as RGBA bytes -
+/// for the review timeline. Seeks to the keyframe before `at`, which on a DVD is within
+/// half a second, then decodes forward to the exact time.
+pub fn grab_frame(ffmpeg: &Path, file: &Path, at: f64, width: u32, height: u32) -> Result<Vec<u8>> {
+    let coarse = (at - 2.0).max(0.0);
+    let out = quiet_command(ffmpeg)
+        .args(["-hide_banner", "-nostdin", "-v", "error", "-ss", &format!("{coarse:.3}"), "-i"])
+        .arg(file)
+        .args(["-ss", &format!("{:.3}", at - coarse), "-map", "0:v:0", "-frames:v", "1", "-an", "-sn"])
+        .args(["-vf", &format!("scale={width}:{height}"), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .output()
+        .context("could not run ffmpeg")?;
+    let want = (width * height * 4) as usize;
+    if out.stdout.len() < want {
+        bail!("no frame at {at:.1} s");
+    }
+    Ok(out.stdout[..want].to_vec())
+}
+
 /// Cut `source` into `[start, end)` losslessly. `end` None runs to the end of the file.
 /// Cut `[start, end)` out of a remuxed title, copying every stream. Chapters come from
 /// `chapters` (an ffmetadata file already shifted to the cut) - ffmpeg drops the source's

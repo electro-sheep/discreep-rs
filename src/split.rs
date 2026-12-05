@@ -96,7 +96,7 @@ pub fn breaks_from_lengths(lengths: &[f64], blacks: &[Black]) -> Vec<f64> {
     cuts
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Part {
     pub start: f64,
     pub end: f64,

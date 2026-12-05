@@ -15,6 +15,7 @@ use crate::dvdcss::DvdCss;
 use crate::library::{self, Integrity};
 use crate::media;
 use crate::musicbrainz::{self, Release};
+use crate::review::SplitPlan;
 use crate::split;
 
 #[derive(Debug, Clone)]
@@ -56,6 +57,9 @@ pub struct Options {
     pub english_only: bool,
     pub keep_stream: bool,
     pub eject_when_done: bool,
+    /// After splitting episodes, keep the combined video and the split plan so the breaks
+    /// can be reviewed and re-cut (see `review`).
+    pub keep_for_review: bool,
     /// Where the rip reads the disc's name, if it may still be being typed (or looked up)
     /// while the disc decrypts. None: the targets' names are final.
     pub name: Option<PendingName>,
@@ -366,12 +370,9 @@ fn rip_all(
                     remux_and_verify(ctx, tools, ts, &stream, &combined, options, &step).and_then(|_| {
                         let blacks = find_blacks(ctx, tools, &combined, &step)?;
                         let parts = plan_parts(ctx, ts, &combined, tools, &blacks, *count)?;
-                        let (lines, next) =
-                            split_episodes(ctx, tools, ts, &combined, root, show, *season, first, &parts, &step)?;
+                        let plan = new_plan(scan, ts, &combined, root, show, *season, first, &blacks, parts);
+                        let (lines, next) = cut_and_keep(ctx, tools, plan, options, &step)?;
                         next_episode = Some(next);
-                        if !options.keep_stream {
-                            let _ = std::fs::remove_file(&combined);
-                        }
                         Ok(lines)
                     })
                 }
@@ -386,10 +387,9 @@ fn rip_all(
                     if parts.iter().filter(|p| p.episode).count() >= 3 {
                         let first = next_episode.unwrap_or(*first_episode);
                         ctx.log(format!("  looks like TV - filing as {name} season {season}"));
-                        let (lines, next) =
-                            split_episodes(ctx, tools, ts, &combined, root, name, *season, first, &parts, &step)?;
+                        let plan = new_plan(scan, ts, &combined, root, name, *season, first, &blacks, parts);
+                        let (lines, next) = cut_and_keep(ctx, tools, plan, options, &step)?;
                         next_episode = Some(next);
-                        let _ = std::fs::remove_file(&combined);
                         Ok(lines)
                     } else {
                         let dest = library::movie_path(root, name);
@@ -524,19 +524,88 @@ fn plan_parts(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn split_episodes(
-    ctx: &Ctx,
-    tools: &Tools,
+fn new_plan(
+    scan: &DiscScan,
     ts: &TitleSet,
     combined: &Path,
     root: &Path,
     show: &str,
     season: u32,
     first: u32,
-    parts: &[split::Part],
+    blacks: &[media::Black],
+    parts: Vec<split::Part>,
+) -> SplitPlan {
+    SplitPlan {
+        label: scan.label.clone(),
+        source: combined.to_path_buf(),
+        library: root.to_path_buf(),
+        show: show.to_string(),
+        season,
+        first_episode: first,
+        total: parts.last().map_or(0.0, |p| p.end),
+        widescreen: ts.info.widescreen,
+        chapters: ts.chapters(),
+        blacks: blacks.iter().map(|b| (b.start, b.end)).collect(),
+        parts,
+        files: Vec::new(),
+    }
+}
+
+/// Cut the episodes, then either keep the combined video and the plan for review or
+/// delete the video. Returns the summary lines and the next episode number.
+fn cut_and_keep(
+    ctx: &Ctx,
+    tools: &Tools,
+    mut plan: SplitPlan,
+    options: &Options,
     step: &str,
 ) -> Result<(Vec<String>, u32)> {
-    let chapters = ts.chapters();
+    let (lines, next, files) = split_episodes(ctx, tools, &plan, step)?;
+    plan.files = files;
+    if options.keep_for_review {
+        plan.save()?;
+        ctx.log("  combined video kept - the episode breaks can be checked under Review episodes");
+    } else if !options.keep_stream {
+        let _ = std::fs::remove_file(&plan.source);
+    }
+    Ok((lines, next))
+}
+
+/// Re-cut a reviewed split: the files the last cut wrote are replaced by the plan's parts.
+pub fn run_resplit(tools: Tools, mut plan: SplitPlan, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
+    let ctx = Ctx { tx: &tx, cancel: &cancel, log_file: log_path(&plan.library, &format!("{}_recut", plan.label)) };
+    ctx.log(format!("=== re-cutting {} season {} from {} ===", plan.show, plan.season, plan.source.display()));
+    let old = std::mem::take(&mut plan.files);
+    for f in &old {
+        let _ = std::fs::remove_file(f);
+    }
+    let step = format!("Re-cutting {}", plan.show);
+    let result = split_episodes(&ctx, &tools, &plan, &step).and_then(|(lines, _, files)| {
+        plan.files = files;
+        plan.save()?;
+        Ok(lines)
+    });
+    let (ok, summary) = match result {
+        Ok(lines) => (true, lines.join("\n")),
+        Err(e) => {
+            // Keep the list of what was there so nothing is orphaned by a second attempt.
+            plan.files = old;
+            let _ = plan.save();
+            (false, format!("Re-cut failed: {e:#}"))
+        }
+    };
+    ctx.log(format!("=== {} ===\n{summary}", if ok { "finished" } else { "FAILED" }));
+    let _ = tx.send(Event::Done { ok, summary });
+}
+
+/// Cut `plan`'s parts out of its combined video into the library. Returns the summary
+/// lines, the next episode number and the files written.
+fn split_episodes(ctx: &Ctx, tools: &Tools, plan: &SplitPlan, step: &str) -> Result<(Vec<String>, u32, Vec<PathBuf>)> {
+    let (combined, root, show, season, first) =
+        (&plan.source, &plan.library, plan.show.as_str(), plan.season, plan.first_episode);
+    let parts = &plan.parts;
+    let chapters = &plan.chapters;
+    let mut files = Vec::new();
     let episodes = parts.iter().filter(|p| p.episode).count();
     ctx.log(format!(
         "  {episodes} episode(s), {} extra(s); parts: {}",
@@ -561,7 +630,7 @@ fn split_episodes(
         }
         let length = part.end - part.start;
         let ch_file = combined.with_extension(format!("part{i}.chapters.txt"));
-        let shifted = media::chapters_within(&chapters, part.start, part.end);
+        let shifted = media::chapters_within(chapters, part.start, part.end);
         std::fs::write(&ch_file, media::chapters_metadata(&shifted, length))?;
         let end = (i + 1 < parts.len()).then_some(part.end);
         let args = media::cut_args(combined, &dest, part.start, end, Some(&ch_file));
@@ -572,6 +641,7 @@ fn split_episodes(
         result?;
 
         // Each part is checked against the length it was cut to, not just the whole title.
+        files.push(dest.clone());
         let (_, d) = media::probe(&tools.ffprobe, &dest)?;
         let (integrity, verdict) = library::verify(length, d);
         let line = format!("{name}: {verdict}");
@@ -586,7 +656,7 @@ fn split_episodes(
             extra += 1;
         }
     }
-    Ok((lines, ep))
+    Ok((lines, ep, files))
 }
 
 fn langs(v: &[(usize, Option<String>)]) -> String {

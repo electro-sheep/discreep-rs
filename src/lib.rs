@@ -14,5 +14,6 @@ pub mod library;
 pub mod media;
 pub mod musicbrainz;
 pub mod pipeline;
+pub mod review;
 pub mod split;
 pub mod tools;

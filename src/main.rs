@@ -11,7 +11,10 @@ use discreep::library;
 use discreep::pipeline::{
     self, CdPlan, CdScan, CdTrackPlan, DiscKind, Event, Options, PendingName, RipItem, Target, Tools,
 };
+use discreep::review::{self, SplitPlan};
 use discreep::{dvdcss, split, tools};
+
+mod review_ui;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
@@ -40,6 +43,8 @@ struct Settings {
     cd_read_offset: Option<i32>,
     /// Read CD tracks AccurateRip can't vouch for twice and compare.
     cd_secure: bool,
+    /// Keep the combined video after splitting episodes, for Review episodes.
+    keep_for_review: bool,
 }
 
 impl Default for Settings {
@@ -57,6 +62,7 @@ impl Default for Settings {
             disc_kind: DiscKind::Auto,
             cd_read_offset: None,
             cd_secure: true,
+            keep_for_review: true,
         }
     }
 }
@@ -194,6 +200,12 @@ struct App {
     suggestions: Vec<Film>,
     /// The disc's IFO fingerprint, to remember its name by once ripped.
     fingerprint: String,
+    /// The episode-break editor, when open.
+    review: Option<review_ui::Review>,
+    /// Splits in staging waiting for review.
+    pending_reviews: Vec<SplitPlan>,
+    /// The running job is a re-cut (not a rip).
+    recutting: bool,
 }
 
 /// Look `name` up on Wikidata off the UI thread; the answer arrives on the receiver.
@@ -222,7 +234,7 @@ impl App {
                 std::thread::sleep(std::time::Duration::from_secs(3));
             }
         });
-        Self {
+        let mut app = Self {
             settings,
             drives: tools::optical_drives(),
             scan: None,
@@ -250,7 +262,12 @@ impl App {
             film_lookup: None,
             suggestions: vec![],
             fingerprint: String::new(),
-        }
+            review: None,
+            pending_reviews: vec![],
+            recutting: false,
+        };
+        app.refresh_reviews();
+        app
     }
 
     /// Auto-rip: a disc we haven't handled yet has appeared -> scan it; `on_scanned` rips it.
@@ -321,6 +338,7 @@ impl App {
             english_only: self.settings.english_only,
             keep_stream: self.settings.keep_stream,
             eject_when_done: self.settings.eject_when_done,
+            keep_for_review: self.settings.keep_for_review,
             name: Some(self.pending.clone()),
         };
         let (tx, rx) = channel();
@@ -349,6 +367,7 @@ impl App {
             english_only: self.settings.english_only,
             keep_stream: self.settings.keep_stream,
             eject_when_done: self.settings.eject_when_done,
+            keep_for_review: false,
             name: None,
         };
         let (tx, rx) = channel();
@@ -649,6 +668,60 @@ impl App {
         }
     }
 
+    fn staging(&self) -> PathBuf {
+        PathBuf::from(&self.settings.library_root).join(".discreep-staging")
+    }
+
+    fn refresh_reviews(&mut self) {
+        self.pending_reviews = review::pending(&self.staging());
+    }
+
+    fn open_review(&mut self, plan: SplitPlan) {
+        match self.tools() {
+            Ok(t) => self.review = Some(review_ui::Review::new(plan, t.ffmpeg)),
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn start_recut(&mut self) {
+        let Some(r) = &self.review else { return };
+        let tools = match self.tools() {
+            Ok(t) => t,
+            Err(e) => return self.status = e,
+        };
+        let plan = r.plan.clone();
+        if let Err(e) = plan.save() {
+            return self.status = format!("{e:#}");
+        }
+        let (tx, rx) = channel();
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        self.rx = Some(rx);
+        self.busy = true;
+        self.recutting = true;
+        self.last_result = None;
+        std::thread::spawn(move || pipeline::run_resplit(tools, plan, tx, cancel));
+    }
+
+    fn review_panel(&mut self, ui: &mut egui::Ui) {
+        let busy = self.busy;
+        let Some(r) = &mut self.review else { return };
+        let action = egui::ScrollArea::vertical().show(ui, |ui| r.ui(ui, busy)).inner;
+        match action {
+            review_ui::Action::None => {}
+            review_ui::Action::Recut => self.start_recut(),
+            review_ui::Action::Accept => {
+                if let Some(r) = self.review.take() {
+                    r.plan.discard();
+                    self.log
+                        .push(format!("{} season {}: breaks accepted, kept video deleted", r.plan.show, r.plan.season));
+                }
+                self.refresh_reviews();
+            }
+            review_ui::Action::Close => self.review = None,
+        }
+    }
+
     fn poll(&mut self) {
         let Some(rx) = &self.rx else { return };
         let mut finished = false;
@@ -665,7 +738,14 @@ impl App {
                 Event::CdScanned(c) => cd_scanned = Some(c),
                 Event::DriveOffset(o) => self.settings.cd_read_offset = Some(o),
                 Event::Done { ok, summary } => {
-                    if ok && self.scan.is_some() && !summary.starts_with("Scan") && !self.fingerprint.is_empty() {
+                    if std::mem::take(&mut self.recutting) {
+                        if let Some(r) = &mut self.review
+                            && let Ok(plan) = SplitPlan::load(&SplitPlan::file_for(&r.plan.source))
+                        {
+                            r.reload(plan);
+                        }
+                    } else if ok && self.scan.is_some() && !summary.starts_with("Scan") && !self.fingerprint.is_empty()
+                    {
                         let disc = library::KnownDisc {
                             kind: if self.mode == Mode::Movie { "movie" } else { "show" }.into(),
                             name: self.current_name(),
@@ -684,6 +764,7 @@ impl App {
             self.busy = false;
             self.rx = None;
             self.progress = 0.0;
+            self.refresh_reviews();
         }
         match (scanned, cd_scanned) {
             (Some(s), _) => self.on_scanned(s),
@@ -825,6 +906,24 @@ impl eframe::App for App {
                 if ui.add_enabled(!self.busy, egui::Button::new("Eject")).clicked() {
                     tools::eject(&self.settings.drive);
                 }
+                if !self.pending_reviews.is_empty() {
+                    let mut open = None;
+                    ui.menu_button(format!("✂ Review episodes ({})", self.pending_reviews.len()), |ui| {
+                        for plan in &self.pending_reviews {
+                            let eps = plan.parts.iter().filter(|p| p.episode).count();
+                            let label = format!("{} season {} - {eps} episode(s) from {}", plan.show, plan.season, plan.label);
+                            if ui.button(label).clicked() {
+                                open = Some(plan.clone());
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Check where each episode was cut, and move the breaks if they're off");
+                    if let Some(plan) = open {
+                        self.open_review(plan);
+                    }
+                }
                 ui.checkbox(&mut self.settings.auto_rip, "Auto-rip")
                     .on_hover_text("Rip each disc as soon as it's inserted, then eject. Names come from the disc label; logs go to <library>\\.discreep-logs");
                 ui.separator();
@@ -853,6 +952,7 @@ impl eframe::App for App {
                 });
                 ui.checkbox(&mut self.settings.english_only, "English only - English audio and subtitles (forced subs included); other dubs and subtitle languages are dropped");
                 ui.checkbox(&mut self.settings.keep_stream, "Keep the decrypted stream after remuxing (always kept if a remux fails)");
+                ui.checkbox(&mut self.settings.keep_for_review, "After splitting episodes, keep the combined video so the breaks can be reviewed and re-cut (deleted when you accept them)");
                 ui.checkbox(&mut self.settings.eject_when_done, "Eject the disc when finished");
                 ui.checkbox(&mut self.settings.cd_secure, "CD secure mode - read tracks AccurateRip can't vouch for twice and compare");
                 ui.horizontal(|ui| {
@@ -896,6 +996,10 @@ impl eframe::App for App {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.review.is_some() {
+                self.review_panel(ui);
+                return;
+            }
             if self.cd.is_some() {
                 self.cd_panel(ui);
                 return;
