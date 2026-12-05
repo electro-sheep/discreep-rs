@@ -275,6 +275,9 @@ impl App {
             finish_after_recut: false,
         };
         app.refresh_reviews();
+        if let Some(plan) = app.pending_reviews.first().cloned() {
+            app.open_review(plan);
+        }
         app
     }
 
@@ -680,8 +683,14 @@ impl App {
         PathBuf::from(&self.settings.library_root).join(".discreep-staging")
     }
 
+    /// Plans whose every break sits on recurring credits or titles need no look: accept
+    /// them (deleting the kept video) and keep only the ones that do.
     fn refresh_reviews(&mut self) {
-        self.pending_reviews = review::pending(&self.staging());
+        let (sure, unsure): (Vec<_>, Vec<_>) = review::pending(&self.staging()).into_iter().partition(|p| p.confident());
+        for plan in sure {
+            plan.discard();
+        }
+        self.pending_reviews = unsure;
     }
 
     fn open_review(&mut self, plan: SplitPlan) {
@@ -1012,24 +1021,6 @@ impl eframe::App for App {
             if self.review.is_some() {
                 self.review_panel(ui);
                 return;
-            }
-            if let Some(plan) = self.pending_reviews.first().cloned() {
-                let more = self.pending_reviews.len() - 1;
-                egui::Frame::new().fill(egui::Color32::from_rgb(70, 55, 15)).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let unsure = plan.cuts().iter().filter(|&&c| plan.evidence(c).is_none()).count();
-                        ui.label(format!(
-                            "⚠ {} season {}: {unsure} episode break(s) worth a quick look{}",
-                            plan.show,
-                            plan.season,
-                            if more > 0 { format!(" (and {more} more disc(s))") } else { String::new() }
-                        ));
-                        if ui.button("Check now").clicked() {
-                            self.open_review(plan);
-                        }
-                    });
-                });
-                ui.add_space(4.0);
             }
             if self.cd.is_some() {
                 self.cd_panel(ui);

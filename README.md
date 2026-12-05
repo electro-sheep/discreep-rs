@@ -77,7 +77,7 @@ disc is, rips it, files it, checks it and ejects it, then waits for the next one
   (6 episodes, then 20 minutes of clips) both come out exactly right.
 - **Reviewing episode breaks.** When every break sits on recurring titles or credits,
   the split is done and the combined video is deleted. Otherwise the video is kept, and
-  the review opens when the rip finishes (or later, from the prompt above the disc):
+  the review opens when the rip finishes (or, if put off with Later, the next time DISCReep starts):
   - an overview of the whole disc: episodes, titles (green) and credits (purple), and
     each break marked confirmed (green) or black-gap-only (amber ⚠);
   - the selected break up close: drag it (it snaps to black gaps; hold Alt not to),
