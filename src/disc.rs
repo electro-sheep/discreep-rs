@@ -286,7 +286,8 @@ impl Sectors for DvdCss {
         self.seek(lba, SEEK_KEY).is_ok()
     }
     fn read(&mut self, lba: u32, n: u32, buf: &mut [u8]) -> bool {
-        self.seek(lba, NOFLAGS).is_ok() && matches!(DvdCss::read(self, buf, n as usize, READ_DECRYPT), Ok(r) if r == n as usize)
+        self.seek(lba, NOFLAGS).is_ok()
+            && matches!(DvdCss::read(self, buf, n as usize, READ_DECRYPT), Ok(r) if r == n as usize)
     }
 }
 
@@ -299,9 +300,10 @@ const BLOCK: u32 = 32;
 /// Bad sectors in a row before the second pass stops working into a patch from that side.
 const GIVE_UP: u32 = 4;
 
-/// A run of blanked sectors to come back to.
-struct Gap {
-    /// The VOB it lies in (its first sector keys the decryption).
+/// A run of sectors on the disc and where it goes in the output.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Span {
+    /// The first sector of the VOB it lies in, which keys the decryption.
     key: u32,
     lba: u32,
     len: u32,
@@ -309,11 +311,24 @@ struct Gap {
     at: u64,
 }
 
-/// Write recovered sectors over their blanks; returns how many.
-fn put(out: &mut BufWriter<File>, g: &Gap, lba: u32, data: &[u8]) -> Result<u64> {
-    out.seek(SeekFrom::Start((g.at + (lba - g.lba) as u64) * SECTOR_SIZE as u64))?;
+/// Write sectors read for `span` at their place in the output; returns how many.
+fn put(out: &mut BufWriter<File>, span: &Span, lba: u32, data: &[u8]) -> Result<u64> {
+    out.seek(SeekFrom::Start((span.at + (lba - span.lba) as u64) * SECTOR_SIZE as u64))?;
     out.write_all(data)?;
     Ok((data.len() / SECTOR_SIZE) as u64)
+}
+
+/// The whole title set, VOB by VOB, laid end to end.
+fn title_spans(ts: &TitleSet) -> Vec<Span> {
+    let mut at = 0;
+    ts.vobs
+        .iter()
+        .map(|v| {
+            let span = Span { key: v.lba, lba: v.lba, len: v.sectors(), at };
+            at += v.sectors() as u64;
+            span
+        })
+        .collect()
 }
 
 /// Decrypt a title set into one continuous program stream.
@@ -327,54 +342,111 @@ pub fn extract(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let ranges: Vec<(u32, u32)> = ts.vobs.iter().map(|v| (v.lba, v.sectors())).collect();
-    extract_ranges(css, &ranges, dest, cancel, progress)
+    let spans = title_spans(ts);
+    let file = File::create(dest)?;
+    // Zero-filled to full size up front: whatever is never read stays blank.
+    file.set_len(spans.iter().map(|s| s.len as u64).sum::<u64>() * SECTOR_SIZE as u64)?;
+    copy_spans(css, &spans, file, cancel, progress)
 }
 
-/// Copy each `(lba, sectors)` range in turn, like a data-recovery tool: a scratch must not
-/// stall the copy, because on a damaged disc every failed read can take the drive many
-/// seconds of retrying. So the first pass skips over damage (further each time a read in a
-/// row fails), blanks it and carries on. The second pass goes back to each blanked patch and
-/// reads inwards from both edges until the sectors stop reading, so only the core of a
-/// scratch stays blank. Blanks keep the stream aligned: a glitch, not a lost title.
-fn extract_ranges(
+/// Runs of blank (all-zero) sectors in a stream, as (first sector, count). A real DVD
+/// sector never is all zeros - each starts with a pack header - so these are exactly the
+/// sectors an earlier copy could not read.
+pub fn blank_runs(path: &Path) -> Result<Vec<(u64, u64)>> {
+    use std::io::Read;
+    let mut file = std::io::BufReader::with_capacity(8 << 20, File::open(path)?);
+    let mut sector = vec![0u8; SECTOR_SIZE];
+    let (mut runs, mut i, mut start) = (Vec::new(), 0u64, None);
+    while file.read_exact(&mut sector).is_ok() {
+        let blank = sector.iter().all(|&b| b == 0);
+        match (blank, start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                runs.push((s, i - s));
+                start = None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some(s) = start {
+        runs.push((s, i - s));
+    }
+    Ok(runs)
+}
+
+/// Where blank output runs lie on the disc, split at VOB boundaries.
+fn spans_for(ts: &TitleSet, runs: &[(u64, u64)]) -> Vec<Span> {
+    let mut spans = Vec::new();
+    for v in title_spans(ts) {
+        let (v_start, v_end) = (v.at, v.at + v.len as u64);
+        for &(s, n) in runs {
+            let (a, b) = (s.max(v_start), (s + n).min(v_end));
+            if a < b {
+                spans.push(Span { key: v.key, lba: v.lba + (a - v_start) as u32, len: (b - a) as u32, at: a });
+            }
+        }
+    }
+    spans
+}
+
+/// Re-read only the sectors an earlier copy left blank (after the disc has been cleaned,
+/// say), writing them into the kept stream in place. Minutes rather than a full rip.
+pub fn mend(
     css: &mut impl Sectors,
-    ranges: &[(u32, u32)],
-    dest: &Path,
+    ts: &TitleSet,
+    stream: &Path,
+    runs: &[(u64, u64)],
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<ExtractResult> {
-    let mut out = BufWriter::with_capacity(4 << 20, File::create(dest)?);
-    let total: u64 = ranges.iter().map(|r| r.1 as u64).sum();
+    let file = std::fs::OpenOptions::new().write(true).open(stream)?;
+    let r = copy_spans(css, &spans_for(ts, runs), file, cancel, progress)?;
+    Ok(ExtractResult { sectors: title_spans(ts).iter().map(|s| s.len as u64).sum(), bad_sectors: r.bad_sectors })
+}
+
+/// Copy each span into the (already full-size, zero-filled) output, like a data-recovery
+/// tool: a scratch must not stall the copy, because on a damaged disc every failed read can
+/// take the drive many seconds of retrying. So the first pass skips over damage (further
+/// each time a read in a row fails), leaves it blank and carries on. The second pass goes
+/// back to each blank patch and reads inwards from both edges until the sectors stop
+/// reading, so only the core of a scratch stays blank. Blanks keep the stream aligned: a
+/// glitch, not a lost title.
+fn copy_spans(
+    css: &mut impl Sectors,
+    spans: &[Span],
+    file: File,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<ExtractResult> {
+    let mut out = BufWriter::with_capacity(4 << 20, file);
+    let total: u64 = spans.iter().map(|r| r.len as u64).sum();
     let mut buf = vec![0u8; CHUNK as usize * SECTOR_SIZE];
-    let zeros = vec![0u8; CHUNK as usize * SECTOR_SIZE];
-    let mut gaps: Vec<Gap> = Vec::new();
+    let mut gaps: Vec<Span> = Vec::new();
     let (mut done, mut bad) = (0u64, 0u64);
     let check = |cancel: &AtomicBool| if cancel.load(Ordering::Relaxed) { bail!("cancelled") } else { Ok(()) };
 
-    for &(key, len) in ranges {
-        let end = key + len;
-        let mut pos = key;
+    let mut keyed_for = None;
+    for span in spans {
+        let end = span.lba + span.len;
+        let mut pos = span.lba;
         let mut skip = CHUNK;
-        let keyed = css.rekey(key); // derives this VOB's title key
+        if keyed_for != Some(span.key) {
+            keyed_for = css.rekey(span.key).then_some(span.key); // this VOB's title key
+        }
         while pos < end {
             check(cancel)?;
             let want = CHUNK.min(end - pos);
-            let n = if keyed && css.read(pos, want, &mut buf) {
-                out.write_all(&buf[..want as usize * SECTOR_SIZE])?;
+            let n = if keyed_for.is_some() && css.read(pos, want, &mut buf) {
+                put(&mut out, span, pos, &buf[..want as usize * SECTOR_SIZE])?;
                 skip = CHUNK;
                 want
             } else {
+                // Left as it is: zeros.
                 let n = skip.min(end - pos);
-                let mut left = n as usize * SECTOR_SIZE;
-                while left > 0 {
-                    let w = left.min(zeros.len());
-                    out.write_all(&zeros[..w])?;
-                    left -= w;
-                }
                 match gaps.last_mut() {
-                    Some(g) if g.key == key && g.lba + g.len == pos => g.len += n,
-                    _ => gaps.push(Gap { key, lba: pos, len: n, at: done }),
+                    Some(g) if g.key == span.key && g.lba + g.len == pos => g.len += n,
+                    _ => gaps.push(Span { key: span.key, lba: pos, len: n, at: span.at + (pos - span.lba) as u64 }),
                 }
                 bad += n as u64;
                 skip = (skip * 2).min(MAX_SKIP);
@@ -484,12 +556,51 @@ mod tests {
 
     fn copy(name: &str, fake: &mut Fake, ranges: &[(u32, u32)]) -> (ExtractResult, Vec<u32>) {
         let dest = std::env::temp_dir().join(format!("discreep-extract-{}-{name}.vob", std::process::id()));
-        let r = extract_ranges(fake, ranges, &dest, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let ts = title(ranges);
+        let r = extract(fake, &ts, &dest, &AtomicBool::new(false), &mut |_| {}).unwrap();
         let data = std::fs::read(&dest).unwrap();
         let _ = std::fs::remove_file(&dest);
         // 0 marks a blanked sector; otherwise the LBA it came from, plus one.
         let tags = data.chunks(SECTOR_SIZE).map(|s| u32::from_le_bytes(s[..4].try_into().unwrap())).collect();
         (r, tags)
+    }
+
+    fn title(ranges: &[(u32, u32)]) -> TitleSet {
+        let mut ts = set(1, 90.0, true, 0);
+        ts.vobs = ranges
+            .iter()
+            .enumerate()
+            .map(|(i, &(lba, n))| DirEntry {
+                name: format!("VTS_01_{}.VOB", i + 1),
+                lba,
+                size: n as u64 * SECTOR_SIZE as u64,
+                is_dir: false,
+            })
+            .collect();
+        ts
+    }
+
+    #[test]
+    fn a_cleaned_disc_mends_only_the_blanks() {
+        let dest = std::env::temp_dir().join(format!("discreep-mend-{}.vob", std::process::id()));
+        let ts = title(&[(0, 2000), (2600, 3000)]);
+        let no = AtomicBool::new(false);
+        // Scratched across the VOB boundary and further in.
+        let mut dirty = Fake { bad: vec![(1900, 2000), (2600, 2700), (4000, 4100)], reads: 0 };
+        let r = extract(&mut dirty, &ts, &dest, &no, &mut |_| {}).unwrap();
+        assert_eq!(r.bad_sectors, 300);
+        let runs = blank_runs(&dest).unwrap();
+        assert_eq!(runs, vec![(1900, 200), (3400, 100)]);
+        // Cleaned: every blank reads now, and only the blanks are read.
+        let mut clean = Fake { bad: vec![], reads: 0 };
+        let r = mend(&mut clean, &ts, &dest, &runs, &no, &mut |_| {}).unwrap();
+        assert_eq!((r.sectors, r.bad_sectors), (5000, 0));
+        assert!(clean.reads <= 4, "{} reads", clean.reads);
+        assert!(blank_runs(&dest).unwrap().is_empty());
+        let data = std::fs::read(&dest).unwrap();
+        let _ = std::fs::remove_file(&dest);
+        let tag = |i: usize| u32::from_le_bytes(data[i * SECTOR_SIZE..i * SECTOR_SIZE + 4].try_into().unwrap());
+        assert_eq!((tag(1950), tag(2050), tag(3450)), (1951, 2651, 4051));
     }
 
     #[test]

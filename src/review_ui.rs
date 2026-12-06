@@ -285,7 +285,11 @@ impl Review {
             ui.label("from episode");
             self.edited |= ui.add(egui::DragValue::new(&mut self.plan.first_episode).range(1..=999)).changed();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Later").on_hover_text("Keep the video; this opens again next time DISCReep starts").clicked() {
+                if ui
+                    .button("Later")
+                    .on_hover_text("Keep the video; this opens again next time DISCReep starts")
+                    .clicked()
+                {
                     action = Action::Later;
                 }
                 let (label, tip) = if self.edited {

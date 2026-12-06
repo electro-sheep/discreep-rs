@@ -323,24 +323,42 @@ fn rip_all(
         // A stream kept from a failed attempt is reused if it is whole: it saves ~25 minutes
         // of drive time. (A partial stream is always deleted, so full size means complete.)
         let kept = std::fs::metadata(&stream).is_ok_and(|m| m.len() == ts.size_bytes() && m.len() > 0);
+        let mut report = |p: disc::Progress| {
+            let mb = |s: u64| s as f64 * 2048.0 / 1e6;
+            let label = if p.rescuing {
+                format!("{step}: going back over the damaged parts - {:.0} MB still unreadable", mb(p.bad))
+            } else {
+                format!(
+                    "{step}: decrypting {:.2}/{:.2} GB{}",
+                    mb(p.done) / 1e3,
+                    mb(p.total) / 1e3,
+                    if p.bad > 0 { format!(", {:.0} MB damaged skipped for now", mb(p.bad)) } else { String::new() }
+                )
+            };
+            ctx.progress(p.done as f32 / p.total.max(1) as f32, label);
+        };
         let extracted = if kept {
             ctx.log(format!("  reusing the decrypted stream kept from an earlier attempt: {}", stream.display()));
-            Ok(disc::ExtractResult { sectors: ts.size_bytes() / 2048, bad_sectors: 0 })
+            ctx.progress(0.0, format!("{step}: checking the kept stream for parts the last attempt could not read"));
+            match disc::blank_runs(&stream) {
+                Ok(runs) if runs.is_empty() => {
+                    Ok(disc::ExtractResult { sectors: ts.size_bytes() / 2048, bad_sectors: 0 })
+                }
+                Ok(runs) => {
+                    let blank: u64 = runs.iter().map(|r| r.1).sum();
+                    ctx.log(format!(
+                        "  {} part(s), {:.0} MB, were unreadable last time - re-reading just those from the disc",
+                        runs.len(),
+                        blank as f64 * 2048.0 / 1e6
+                    ));
+                    disc::mend(&mut css, ts, &stream, &runs, ctx.cancel, &mut report).inspect(|r| {
+                        ctx.log(format!("  recovered {:.0} MB of them", (blank - r.bad_sectors) as f64 * 2048.0 / 1e6))
+                    })
+                }
+                Err(e) => Err(e),
+            }
         } else {
-            disc::extract(&mut css, ts, &stream, ctx.cancel, &mut |p| {
-                let mb = |s: u64| s as f64 * 2048.0 / 1e6;
-                let label = if p.rescuing {
-                    format!("{step}: going back over the damaged parts - {:.0} MB still unreadable", mb(p.bad))
-                } else {
-                    format!(
-                        "{step}: decrypting {:.2}/{:.2} GB{}",
-                        mb(p.done) / 1e3,
-                        mb(p.total) / 1e3,
-                        if p.bad > 0 { format!(", {:.0} MB damaged skipped for now", mb(p.bad)) } else { String::new() }
-                    )
-                };
-                ctx.progress(p.done as f32 / p.total.max(1) as f32, label);
-            })
+            disc::extract(&mut css, ts, &stream, ctx.cancel, &mut report)
         };
         // A partial stream is useless (it can't be resumed) - don't leave it in staging.
         let extracted = match extracted {
@@ -357,7 +375,11 @@ fn rip_all(
             ctx.log(format!(
                 "  {} unreadable sector(s) ({pct:.3}%, about {secs:.1} s of video) blanked - {}",
                 extracted.bad_sectors,
-                if secs < 2.0 { "a brief glitch at most" } else { "the disc is damaged there; cleaning it and re-ripping may recover more" }
+                if secs < 2.0 {
+                    "a brief glitch at most"
+                } else {
+                    "the disc is damaged there; cleaning it and re-ripping may recover more"
+                }
             ));
         } else {
             ctx.log("  no unreadable sectors");

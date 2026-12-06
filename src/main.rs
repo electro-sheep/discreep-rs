@@ -688,7 +688,8 @@ impl App {
     /// Plans whose every break sits on recurring credits or titles need no look: accept
     /// them (deleting the kept video) and keep only the ones that do.
     fn refresh_reviews(&mut self) {
-        let (sure, unsure): (Vec<_>, Vec<_>) = review::pending(&self.staging()).into_iter().partition(|p| p.confident());
+        let (sure, unsure): (Vec<_>, Vec<_>) =
+            review::pending(&self.staging()).into_iter().partition(|p| p.confident());
         for plan in sure {
             plan.discard();
         }
