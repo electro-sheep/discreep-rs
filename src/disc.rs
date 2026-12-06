@@ -298,7 +298,98 @@ const MAX_SKIP: u32 = 16_384;
 /// Read size on the second pass, before falling back to single sectors.
 const BLOCK: u32 = 32;
 /// Bad sectors in a row before the second pass stops working into a patch from that side.
-const GIVE_UP: u32 = 4;
+const GIVE_UP: u32 = 3;
+/// Failed reads the second pass may spend across the whole title: on a damaged disc each
+/// costs the drive about 7 s of retrying, so this bounds the pass to ~20 minutes.
+const RESCUE_FAILS: u32 = 160;
+/// ...but every patch gets at least this many.
+const MIN_SHARE: u32 = 12;
+/// Patches smaller than this are left blank rather than probed further.
+const MIN_PROBE: u32 = 64;
+
+/// One patch's share of failed reads on the second pass.
+struct Rescue {
+    budget: u32,
+    fails: u32,
+}
+
+impl Rescue {
+    fn spent(&self) -> bool {
+        self.fails >= self.budget
+    }
+
+    fn read(&mut self, css: &mut impl Sectors, lba: u32, n: u32, buf: &mut [u8]) -> bool {
+        let ok = css.read(lba, n, buf);
+        self.fails += u32::from(!ok);
+        ok
+    }
+
+    /// Read inwards from both edges of `[lo, hi)` until sectors stop reading; returns what
+    /// is still blank.
+    #[allow(clippy::too_many_arguments)]
+    fn trim(
+        &mut self,
+        css: &mut impl Sectors,
+        out: &mut BufWriter<File>,
+        g: &Span,
+        mut lo: u32,
+        mut hi: u32,
+        buf: &mut [u8],
+        one: &mut [u8],
+        bad: &mut u64,
+        cancel: &AtomicBool,
+    ) -> Result<(u32, u32)> {
+        // Forwards from the leading edge.
+        let mut misses = 0;
+        while lo < hi && misses < GIVE_UP && !self.spent() {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("cancelled");
+            }
+            let n = BLOCK.min(hi - lo);
+            if self.read(css, lo, n, buf) {
+                *bad -= put(out, g, lo, &buf[..n as usize * SECTOR_SIZE])?;
+                lo += n;
+                misses = 0;
+            } else {
+                let stop = lo + n;
+                while lo < stop && misses < GIVE_UP && !self.spent() {
+                    if self.read(css, lo, 1, one) {
+                        *bad -= put(out, g, lo, one)?;
+                        misses = 0;
+                    } else {
+                        misses += 1;
+                    }
+                    lo += 1;
+                }
+            }
+        }
+        // Backwards from the trailing edge.
+        let mut misses = 0;
+        while lo < hi && misses < GIVE_UP && !self.spent() {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("cancelled");
+            }
+            let n = BLOCK.min(hi - lo);
+            if self.read(css, hi - n, n, buf) {
+                *bad -= put(out, g, hi - n, &buf[..n as usize * SECTOR_SIZE])?;
+                hi -= n;
+                misses = 0;
+            } else {
+                let stop = hi - n;
+                while hi > stop && misses < GIVE_UP && !self.spent() {
+                    if self.read(css, hi - 1, 1, one) {
+                        *bad -= put(out, g, hi - 1, one)?;
+                        misses = 0;
+                    } else {
+                        misses += 1;
+                    }
+                    hi -= 1;
+                }
+            }
+        }
+        Ok((lo, hi))
+    }
+}
 
 /// A run of sectors on the disc and where it goes in the output.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -458,70 +549,41 @@ fn copy_spans(
         }
     }
 
-    // Second pass: shrink each patch from both ends.
+    // Second pass: work into each patch. Damage is often patchy - clusters of bad sectors
+    // with good ones between - so after trimming a patch from both edges its middle is
+    // probed too, and whatever reads splits it into smaller patches to trim in turn.
+    // Failed reads are what cost time, so they are rationed, each patch getting its share.
     let damaged = bad;
-    let mut examined = 0u64;
     let mut one = vec![0u8; SECTOR_SIZE];
     for g in &gaps {
         if !css.rekey(g.key) {
-            examined += g.len as u64;
             continue;
         }
-        let (mut lo, mut hi) = (g.lba, g.lba + g.len); // still blank: [lo, hi)
-        // Forwards from the leading edge.
-        let mut misses = 0;
-        while lo < hi && misses < GIVE_UP {
-            check(cancel)?;
-            let n = BLOCK.min(hi - lo);
-            if css.read(lo, n, &mut buf) {
-                bad -= put(&mut out, g, lo, &buf[..n as usize * SECTOR_SIZE])?;
-                lo += n;
-                misses = 0;
-            } else {
-                let stop = lo + n;
-                while lo < stop && misses < GIVE_UP {
-                    check(cancel)?;
-                    if css.read(lo, 1, &mut one) {
-                        bad -= put(&mut out, g, lo, &one)?;
-                        misses = 0;
-                    } else {
-                        misses += 1;
-                    }
-                    lo += 1;
-                }
+        let share = (RESCUE_FAILS as u64 * g.len as u64 / damaged.max(1)) as u32;
+        let mut r = Rescue { budget: share.max(MIN_SHARE), fails: 0 };
+        let mut todo = vec![(g.lba, g.lba + g.len)];
+        while let Some((lo, hi)) = todo.pop() {
+            if r.spent() {
+                break;
             }
-            progress(Progress { done: examined + (lo - g.lba) as u64, total: damaged, bad, rescuing: true });
-        }
-        // Backwards from the trailing edge.
-        let mut misses = 0;
-        while lo < hi && misses < GIVE_UP {
-            check(cancel)?;
-            let n = BLOCK.min(hi - lo);
-            if css.read(hi - n, n, &mut buf) {
-                bad -= put(&mut out, g, hi - n, &buf[..n as usize * SECTOR_SIZE])?;
-                hi -= n;
-                misses = 0;
-            } else {
-                let stop = hi - n;
-                while hi > stop && misses < GIVE_UP {
-                    check(cancel)?;
-                    if css.read(hi - 1, 1, &mut one) {
-                        bad -= put(&mut out, g, hi - 1, &one)?;
-                        misses = 0;
-                    } else {
-                        misses += 1;
-                    }
-                    hi -= 1;
-                }
+            let (lo, hi) = r.trim(css, &mut out, g, lo, hi, &mut buf, &mut one, &mut bad, cancel)?;
+            if hi - lo < MIN_PROBE || r.spent() {
+                continue;
             }
-            progress(Progress {
-                done: examined + (lo - g.lba) as u64 + (g.lba + g.len - hi) as u64,
-                total: damaged,
-                bad,
-                rescuing: true,
-            });
+            let mid = lo + (hi - lo) / 2;
+            let n = BLOCK.min(hi - mid);
+            check(cancel)?;
+            if r.read(css, mid, n, &mut buf) {
+                bad -= put(&mut out, g, mid, &buf[..n as usize * SECTOR_SIZE])?;
+                todo.push((mid + n, hi));
+                todo.push((lo, mid));
+            } else {
+                todo.push((mid + 1, hi));
+                todo.push((lo, mid));
+            }
+            progress(Progress { done: damaged - bad, total: damaged, bad, rescuing: true });
         }
-        examined += g.len as u64;
+        progress(Progress { done: damaged - bad, total: damaged, bad, rescuing: true });
     }
     out.flush()?;
     Ok(ExtractResult { sectors: done, bad_sectors: bad })
@@ -604,6 +666,20 @@ mod tests {
     }
 
     #[test]
+    fn patchy_damage_is_recovered_from_the_middle_too() {
+        // As on a real disc: bad clusters at both ends of a 20 000-sector patch, good
+        // sectors between them that the edge trimming alone never reaches.
+        let bad = vec![(8374, 8390), (9000, 9004), (12_000, 12_002), (28_920, 28_934)];
+        let mut fake = Fake { bad: bad.clone(), reads: 0 };
+        let (r, tags) = copy("patchy", &mut fake, &[(0, 40_000)]);
+        let truly_bad: u64 = bad.iter().map(|&(a, b)| (b - a) as u64).sum();
+        // Everything readable comes back; a little around each cluster may stay blank.
+        assert!(r.bad_sectors < truly_bad + 200, "{} blank, {truly_bad} truly bad", r.bad_sectors);
+        assert_eq!(tags[20_000], 20_001);
+        assert_eq!(tags[9500], 9501);
+    }
+
+    #[test]
     fn a_scratch_is_skipped_then_trimmed_to_its_core() {
         // A 2000-sector VOB and a 3000-sector one, with a 300-sector scratch in the second.
         let mut fake = Fake { bad: vec![(3500, 3800)], reads: 0 };
@@ -616,8 +692,8 @@ mod tests {
             let expect = if (3500..3800).contains(&lba) { 0 } else { lba + 1 };
             assert_eq!(t, expect, "output sector {i}");
         }
-        // Far fewer reads than a sector-by-sector crawl through every failed chunk.
-        assert!(fake.reads < 120, "{} reads", fake.reads);
+        // Bounded by the second pass's ration of failed reads, not by the patch's size.
+        assert!(fake.reads < 300, "{} reads", fake.reads);
     }
 
     #[test]
