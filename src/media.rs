@@ -303,7 +303,12 @@ pub fn detect_black(ffmpeg: &Path, file: &Path) -> Result<Vec<Black>> {
 /// Black gaps, and a fingerprint of every frame (for finding the titles and credits that
 /// recur in each episode), in one decoding pass. Returns the gaps, the fingerprints and
 /// the frame rate they were taken at.
-pub fn scan_video(ffmpeg: &Path, file: &Path, total: f64) -> Result<(Vec<Black>, Vec<crate::repeats::Print>, f64)> {
+pub fn scan_video(
+    ffmpeg: &Path,
+    file: &Path,
+    total: f64,
+    cancel: &AtomicBool,
+) -> Result<(Vec<Black>, Vec<crate::repeats::Print>, f64)> {
     use crate::repeats::{THUMB_H, THUMB_W, print};
     use std::io::Read;
     let mut child = quiet_command(ffmpeg)
@@ -326,6 +331,11 @@ pub fn scan_video(ffmpeg: &Path, file: &Path, total: f64) -> Result<(Vec<Black>,
     let mut prints = Vec::new();
     let mut thumb = vec![0u8; THUMB_W * THUMB_H];
     while stdout.read_exact(&mut thumb).is_ok() {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("cancelled");
+        }
         prints.push(print(&thumb));
     }
     child.wait()?;

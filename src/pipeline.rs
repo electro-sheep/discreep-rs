@@ -201,8 +201,8 @@ pub enum DiscKind {
     Cd,
 }
 
-pub fn run_scan(tools: Tools, drive: String, kind: DiscKind, tx: Sender<Event>) {
-    let ctx = Ctx { tx: &tx, cancel: &AtomicBool::new(false), log_file: None };
+pub fn run_scan(tools: Tools, drive: String, kind: DiscKind, tx: Sender<Event>, cancel: Arc<AtomicBool>) {
+    let ctx = Ctx { tx: &tx, cancel: &cancel, log_file: None };
     ctx.progress(0.0, format!("Scanning {drive}..."));
     // An audio CD has no filesystem to scan - recognise it by its table of contents.
     let toc = if kind == DiscKind::Dvd { None } else { cd::CdDrive::open(&drive).and_then(|d| d.read_toc()).ok() };
@@ -238,7 +238,15 @@ pub fn run_scan(tools: Tools, drive: String, kind: DiscKind, tx: Sender<Event>) 
         let _ = tx.send(Event::Done { ok: true, summary: "Scan complete".into() });
         return;
     }
+    if cancel.load(Ordering::Relaxed) {
+        let _ = tx.send(Event::Done { ok: false, summary: "Cancelled".into() });
+        return;
+    }
     let result = DvdCss::open(&tools.libdvdcss, &drive).and_then(|mut css| disc::scan(&mut css, &mut |m| ctx.log(m)));
+    if cancel.load(Ordering::Relaxed) {
+        let _ = tx.send(Event::Done { ok: false, summary: "Cancelled".into() });
+        return;
+    }
     match result {
         Ok(scan) => {
             ctx.log(format!(
@@ -503,7 +511,7 @@ fn scan_combined(ctx: &Ctx, tools: &Tools, ts: &TitleSet, combined: &Path, step:
     let (_, total) = media::probe(&tools.ffprobe, combined)?;
     let total = total.unwrap_or(ts.duration());
     ctx.progress(0.0, format!("{step}: finding episode breaks (black gaps, recurring titles and credits)"));
-    let (blacks, prints, rate) = media::scan_video(&tools.ffmpeg, combined, total)?;
+    let (blacks, prints, rate) = media::scan_video(&tools.ffmpeg, combined, total, ctx.cancel)?;
     let seqs = repeats::recurring(&repeats::find_runs(&prints, rate), total);
     let count = |k: repeats::Kind| seqs.iter().filter(|r| r.kind == k).count();
     let (openings, credits) = (count(repeats::Kind::Opening), count(repeats::Kind::Credits));

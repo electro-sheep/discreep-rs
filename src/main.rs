@@ -329,7 +329,9 @@ impl App {
         self.scan = None;
         self.cd = None;
         self.last_result = None;
-        std::thread::spawn(move || pipeline::run_scan(tools, drive, kind, tx));
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let cancel = self.cancel.clone();
+        std::thread::spawn(move || pipeline::run_scan(tools, drive, kind, tx, cancel));
     }
 
     fn start_rip(&mut self) {
@@ -1000,8 +1002,12 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - 90.0).max(100.0);
                 ui.add(egui::ProgressBar::new(self.progress).desired_width(width).text(self.status.clone()));
-                if ui.add_enabled(self.busy, egui::Button::new("Cancel")).clicked() {
+                let cancelling = self.busy && self.cancel.load(Ordering::Relaxed);
+                let label = if cancelling { "Cancelling..." } else { "Cancel" };
+                if ui.add_enabled(self.busy && !cancelling, egui::Button::new(label)).clicked() {
                     self.cancel.store(true, Ordering::Relaxed);
+                    self.status = "Cancelling - stopping as soon as the drive answers its current read".into();
+                    self.log.push("Cancel pressed".into());
                 }
             });
             if let Some((ok, summary)) = &self.last_result {
