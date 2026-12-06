@@ -319,14 +319,19 @@ fn rip_all(
             ctx.log(format!("  reusing the decrypted stream kept from an earlier attempt: {}", stream.display()));
             Ok(disc::ExtractResult { sectors: ts.size_bytes() / 2048, bad_sectors: 0 })
         } else {
-            disc::extract(&mut css, ts, &stream, ctx.cancel, &mut |done, total, bad| {
-                let label = format!(
-                    "{step}: decrypting {:.2}/{:.2} GB{}",
-                    done as f64 * 2048.0 / 1e9,
-                    total as f64 * 2048.0 / 1e9,
-                    if bad > 0 { format!(", {bad} bad sectors") } else { String::new() }
-                );
-                ctx.progress(done as f32 / total.max(1) as f32, label);
+            disc::extract(&mut css, ts, &stream, ctx.cancel, &mut |p| {
+                let mb = |s: u64| s as f64 * 2048.0 / 1e6;
+                let label = if p.rescuing {
+                    format!("{step}: going back over the damaged parts - {:.0} MB still unreadable", mb(p.bad))
+                } else {
+                    format!(
+                        "{step}: decrypting {:.2}/{:.2} GB{}",
+                        mb(p.done) / 1e3,
+                        mb(p.total) / 1e3,
+                        if p.bad > 0 { format!(", {:.0} MB damaged skipped for now", mb(p.bad)) } else { String::new() }
+                    )
+                };
+                ctx.progress(p.done as f32 / p.total.max(1) as f32, label);
             })
         };
         // A partial stream is useless (it can't be resumed) - don't leave it in staging.
@@ -339,9 +344,12 @@ fn rip_all(
         };
         if extracted.bad_sectors > 0 {
             let pct = extracted.bad_sectors as f64 / extracted.sectors.max(1) as f64 * 100.0;
+            // Seconds of picture lost, roughly: the title's length in proportion.
+            let secs = pct / 100.0 * ts.duration();
             ctx.log(format!(
-                "  {} unreadable sector(s) ({pct:.3}%) blanked - a brief glitch at most",
-                extracted.bad_sectors
+                "  {} unreadable sector(s) ({pct:.3}%, about {secs:.1} s of video) blanked - {}",
+                extracted.bad_sectors,
+                if secs < 2.0 { "a brief glitch at most" } else { "the disc is damaged there; cleaning it and re-ripping may recover more" }
             ));
         } else {
             ctx.log("  no unreadable sectors");

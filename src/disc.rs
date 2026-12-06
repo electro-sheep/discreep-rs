@@ -4,10 +4,12 @@
 //! Two rules that are easy to get silently wrong:
 //! * a keyed seek (`SEEK_KEY`) at each VOB's first sector, or the output plays as noise;
 //! * unreadable sectors are zero-filled, never skipped, so the stream stays aligned and a
-//!   bad sector costs a glitch rather than the rest of the title.
+//!   bad sector costs a glitch rather than the rest of the title;
+//! * damage is skipped over first and revisited at the end, so a scratch cannot stall the
+//!   copy for hours on the drive's retries (see `extract_ranges`).
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -259,54 +261,195 @@ pub struct ExtractResult {
     pub bad_sectors: u64,
 }
 
-const CHUNK: usize = 512; // 1 MB per read
+/// How far a copy has got, for the progress bar.
+#[derive(Debug, Clone, Copy)]
+pub struct Progress {
+    /// Sectors through the title (first pass) or through the damage (second pass).
+    pub done: u64,
+    pub total: u64,
+    /// Sectors blanked so far: on the first pass, damage skipped to come back to.
+    pub bad: u64,
+    /// The second pass: going back over damaged patches to recover their edges.
+    pub rescuing: bool,
+}
+
+/// Where sectors come from: the disc through libdvdcss, or a fake in tests.
+pub trait Sectors {
+    /// Derive the title key for the VOB starting at `lba`.
+    fn rekey(&mut self, lba: u32) -> bool;
+    /// Read and decrypt `n` sectors at `lba` into `buf`, all or nothing.
+    fn read(&mut self, lba: u32, n: u32, buf: &mut [u8]) -> bool;
+}
+
+impl Sectors for DvdCss {
+    fn rekey(&mut self, lba: u32) -> bool {
+        self.seek(lba, SEEK_KEY).is_ok()
+    }
+    fn read(&mut self, lba: u32, n: u32, buf: &mut [u8]) -> bool {
+        self.seek(lba, NOFLAGS).is_ok() && matches!(DvdCss::read(self, buf, n as usize, READ_DECRYPT), Ok(r) if r == n as usize)
+    }
+}
+
+/// 1 MB per read.
+const CHUNK: u32 = 512;
+/// The most a failed read skips over on the first pass (32 MB, under a minute of video).
+const MAX_SKIP: u32 = 16_384;
+/// Read size on the second pass, before falling back to single sectors.
+const BLOCK: u32 = 32;
+/// Bad sectors in a row before the second pass stops working into a patch from that side.
+const GIVE_UP: u32 = 4;
+
+/// A run of blanked sectors to come back to.
+struct Gap {
+    /// The VOB it lies in (its first sector keys the decryption).
+    key: u32,
+    lba: u32,
+    len: u32,
+    /// Its position in the output, in sectors.
+    at: u64,
+}
+
+/// Write recovered sectors over their blanks; returns how many.
+fn put(out: &mut BufWriter<File>, g: &Gap, lba: u32, data: &[u8]) -> Result<u64> {
+    out.seek(SeekFrom::Start((g.at + (lba - g.lba) as u64) * SECTOR_SIZE as u64))?;
+    out.write_all(data)?;
+    Ok((data.len() / SECTOR_SIZE) as u64)
+}
 
 /// Decrypt a title set into one continuous program stream.
 pub fn extract(
-    css: &mut DvdCss,
+    css: &mut impl Sectors,
     ts: &TitleSet,
     dest: &Path,
     cancel: &AtomicBool,
-    progress: &mut dyn FnMut(u64, u64, u64),
+    progress: &mut dyn FnMut(Progress),
 ) -> Result<ExtractResult> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut out = BufWriter::with_capacity(4 << 20, File::create(dest)?);
-    let total = ts.sectors();
-    let (mut done, mut bad) = (0u64, 0u64);
-    let mut buf = vec![0u8; CHUNK * SECTOR_SIZE];
+    let ranges: Vec<(u32, u32)> = ts.vobs.iter().map(|v| (v.lba, v.sectors())).collect();
+    extract_ranges(css, &ranges, dest, cancel, progress)
+}
 
-    for vob in &ts.vobs {
-        css.seek(vob.lba, SEEK_KEY)?; // derives this VOB's title key
-        let end = vob.lba + vob.sectors();
-        let mut pos = vob.lba;
+/// Copy each `(lba, sectors)` range in turn, like a data-recovery tool: a scratch must not
+/// stall the copy, because on a damaged disc every failed read can take the drive many
+/// seconds of retrying. So the first pass skips over damage (further each time a read in a
+/// row fails), blanks it and carries on. The second pass goes back to each blanked patch and
+/// reads inwards from both edges until the sectors stop reading, so only the core of a
+/// scratch stays blank. Blanks keep the stream aligned: a glitch, not a lost title.
+fn extract_ranges(
+    css: &mut impl Sectors,
+    ranges: &[(u32, u32)],
+    dest: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<ExtractResult> {
+    let mut out = BufWriter::with_capacity(4 << 20, File::create(dest)?);
+    let total: u64 = ranges.iter().map(|r| r.1 as u64).sum();
+    let mut buf = vec![0u8; CHUNK as usize * SECTOR_SIZE];
+    let zeros = vec![0u8; CHUNK as usize * SECTOR_SIZE];
+    let mut gaps: Vec<Gap> = Vec::new();
+    let (mut done, mut bad) = (0u64, 0u64);
+    let check = |cancel: &AtomicBool| if cancel.load(Ordering::Relaxed) { bail!("cancelled") } else { Ok(()) };
+
+    for &(key, len) in ranges {
+        let end = key + len;
+        let mut pos = key;
+        let mut skip = CHUNK;
+        let keyed = css.rekey(key); // derives this VOB's title key
         while pos < end {
-            if cancel.load(Ordering::Relaxed) {
-                bail!("cancelled");
-            }
-            let want = CHUNK.min((end - pos) as usize);
-            let ok =
-                css.seek(pos, NOFLAGS).is_ok() && matches!(css.read(&mut buf, want, READ_DECRYPT), Ok(n) if n == want);
-            if ok {
-                out.write_all(&buf[..want * SECTOR_SIZE])?;
+            check(cancel)?;
+            let want = CHUNK.min(end - pos);
+            let n = if keyed && css.read(pos, want, &mut buf) {
+                out.write_all(&buf[..want as usize * SECTOR_SIZE])?;
+                skip = CHUNK;
+                want
             } else {
-                // Narrow the failure down one sector at a time, blanking only what fails.
-                let mut one = vec![0u8; SECTOR_SIZE];
-                for i in 0..want as u32 {
-                    let good =
-                        css.seek(pos + i, NOFLAGS).is_ok() && matches!(css.read(&mut one, 1, READ_DECRYPT), Ok(1));
-                    if !good {
-                        one.fill(0);
-                        bad += 1;
+                let n = skip.min(end - pos);
+                let mut left = n as usize * SECTOR_SIZE;
+                while left > 0 {
+                    let w = left.min(zeros.len());
+                    out.write_all(&zeros[..w])?;
+                    left -= w;
+                }
+                match gaps.last_mut() {
+                    Some(g) if g.key == key && g.lba + g.len == pos => g.len += n,
+                    _ => gaps.push(Gap { key, lba: pos, len: n, at: done }),
+                }
+                bad += n as u64;
+                skip = (skip * 2).min(MAX_SKIP);
+                n
+            };
+            pos += n;
+            done += n as u64;
+            progress(Progress { done, total, bad, rescuing: false });
+        }
+    }
+
+    // Second pass: shrink each patch from both ends.
+    let damaged = bad;
+    let mut examined = 0u64;
+    let mut one = vec![0u8; SECTOR_SIZE];
+    for g in &gaps {
+        if !css.rekey(g.key) {
+            examined += g.len as u64;
+            continue;
+        }
+        let (mut lo, mut hi) = (g.lba, g.lba + g.len); // still blank: [lo, hi)
+        // Forwards from the leading edge.
+        let mut misses = 0;
+        while lo < hi && misses < GIVE_UP {
+            check(cancel)?;
+            let n = BLOCK.min(hi - lo);
+            if css.read(lo, n, &mut buf) {
+                bad -= put(&mut out, g, lo, &buf[..n as usize * SECTOR_SIZE])?;
+                lo += n;
+                misses = 0;
+            } else {
+                let stop = lo + n;
+                while lo < stop && misses < GIVE_UP {
+                    check(cancel)?;
+                    if css.read(lo, 1, &mut one) {
+                        bad -= put(&mut out, g, lo, &one)?;
+                        misses = 0;
+                    } else {
+                        misses += 1;
                     }
-                    out.write_all(&one)?;
+                    lo += 1;
                 }
             }
-            pos += want as u32;
-            done += want as u64;
-            progress(done, total, bad);
+            progress(Progress { done: examined + (lo - g.lba) as u64, total: damaged, bad, rescuing: true });
         }
+        // Backwards from the trailing edge.
+        let mut misses = 0;
+        while lo < hi && misses < GIVE_UP {
+            check(cancel)?;
+            let n = BLOCK.min(hi - lo);
+            if css.read(hi - n, n, &mut buf) {
+                bad -= put(&mut out, g, hi - n, &buf[..n as usize * SECTOR_SIZE])?;
+                hi -= n;
+                misses = 0;
+            } else {
+                let stop = hi - n;
+                while hi > stop && misses < GIVE_UP {
+                    check(cancel)?;
+                    if css.read(hi - 1, 1, &mut one) {
+                        bad -= put(&mut out, g, hi - 1, &one)?;
+                        misses = 0;
+                    } else {
+                        misses += 1;
+                    }
+                    hi -= 1;
+                }
+            }
+            progress(Progress {
+                done: examined + (lo - g.lba) as u64 + (g.lba + g.len - hi) as u64,
+                total: damaged,
+                bad,
+                rescuing: true,
+            });
+        }
+        examined += g.len as u64;
     }
     out.flush()?;
     Ok(ExtractResult { sectors: done, bad_sectors: bad })
@@ -315,6 +458,76 @@ pub fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disc whose sectors hold their own LBA, with some that never read.
+    struct Fake {
+        bad: Vec<(u32, u32)>,
+        reads: u32,
+    }
+
+    impl Sectors for Fake {
+        fn rekey(&mut self, _: u32) -> bool {
+            true
+        }
+        fn read(&mut self, lba: u32, n: u32, buf: &mut [u8]) -> bool {
+            self.reads += 1;
+            if (lba..lba + n).any(|s| self.bad.iter().any(|&(a, b)| (a..b).contains(&s))) {
+                return false;
+            }
+            for (i, sector) in buf.chunks_mut(SECTOR_SIZE).take(n as usize).enumerate() {
+                sector.fill(0);
+                sector[..4].copy_from_slice(&(lba + i as u32 + 1).to_le_bytes());
+            }
+            true
+        }
+    }
+
+    fn copy(name: &str, fake: &mut Fake, ranges: &[(u32, u32)]) -> (ExtractResult, Vec<u32>) {
+        let dest = std::env::temp_dir().join(format!("discreep-extract-{}-{name}.vob", std::process::id()));
+        let r = extract_ranges(fake, ranges, &dest, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        let data = std::fs::read(&dest).unwrap();
+        let _ = std::fs::remove_file(&dest);
+        // 0 marks a blanked sector; otherwise the LBA it came from, plus one.
+        let tags = data.chunks(SECTOR_SIZE).map(|s| u32::from_le_bytes(s[..4].try_into().unwrap())).collect();
+        (r, tags)
+    }
+
+    #[test]
+    fn a_scratch_is_skipped_then_trimmed_to_its_core() {
+        // A 2000-sector VOB and a 3000-sector one, with a 300-sector scratch in the second.
+        let mut fake = Fake { bad: vec![(3500, 3800)], reads: 0 };
+        let (r, tags) = copy("scratch", &mut fake, &[(0, 2000), (2600, 3000)]);
+        assert_eq!(r.sectors, 5000);
+        assert_eq!(tags.len(), 5000);
+        assert_eq!(r.bad_sectors, 300);
+        for (i, &t) in tags.iter().enumerate() {
+            let lba = if i < 2000 { i as u32 } else { 2600 + (i as u32 - 2000) };
+            let expect = if (3500..3800).contains(&lba) { 0 } else { lba + 1 };
+            assert_eq!(t, expect, "output sector {i}");
+        }
+        // Far fewer reads than a sector-by-sector crawl through every failed chunk.
+        assert!(fake.reads < 120, "{} reads", fake.reads);
+    }
+
+    #[test]
+    fn a_long_scratch_costs_few_failed_reads() {
+        // 100 MB unreadable: skipping further each time keeps the failures down.
+        let mut fake = Fake { bad: vec![(1000, 52_200)], reads: 0 };
+        let (r, tags) = copy("long", &mut fake, &[(0, 60_000)]);
+        assert_eq!(r.bad_sectors, 51_200);
+        assert_eq!(tags[999], 1000);
+        assert_eq!(tags[52_200], 52_201);
+        assert!(fake.reads < 600, "{} reads", fake.reads);
+    }
+
+    #[test]
+    fn scattered_bad_sectors_are_all_recovered_around() {
+        let mut fake = Fake { bad: vec![(700, 701), (1500, 1502)], reads: 0 };
+        let (r, tags) = copy("scattered", &mut fake, &[(0, 2048)]);
+        assert_eq!(r.bad_sectors, 3);
+        assert_eq!(tags.iter().filter(|&&t| t == 0).count(), 3);
+        assert_eq!(tags[701], 702);
+    }
 
     fn entry(name: &str, size: u64) -> DirEntry {
         DirEntry { name: name.into(), lba: 0, size, is_dir: false }
